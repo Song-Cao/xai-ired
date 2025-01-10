@@ -169,3 +169,4 @@ data/
 data/raw/
 dev.py
 version.py
+shared
