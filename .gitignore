@@ -170,3 +170,4 @@ data/raw/
 dev.py
 version.py
 shared
+.project
