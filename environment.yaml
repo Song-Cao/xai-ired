@@ -1,0 +1,45 @@
+name: hollfelder 
+
+channels:
+  - pytorch
+  - conda-forge
+  - defaults
+  
+dependencies:
+  - python=3.11
+
+  # General
+  - cytoolz
+  - loguru
+  - jupyter
+  - ipykernel
+  - debugpy
+  - pytest
+
+  # Data wrangling
+  - numpy
+  - pandas
+  - scipy
+  - biotite
+  - openpyxl
+
+  # Visualization
+  - matplotlib
+  - seaborn
+  - holoviews
+
+  # Machine Learning / Data Science
+  - scikit-learn
+  - statsmodels
+  - shap
+  - xgboost
+  - pytorch
+
+  # Other
+  - pip
+  - pip:
+    - pymol-remote
+    - ruff==0.9.2
+    - python-dotenv
+    - commitizen
+    - openpyxl

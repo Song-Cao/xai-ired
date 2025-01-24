@@ -1,5 +1,5 @@
 [project]
-name = "src"
+name = "xai"
 dynamic = ["version"]
 description = "TODO"
 readme = "README.md"
@@ -21,13 +21,13 @@ build-backend = "hatchling.build"
 source = "vcs"
 
 [tool.hatch.build.hooks.vcs]
-version-file = "src/src/version.py"
+version-file = "src/xai/version.py"
 
 [tool.hatch.metadata]
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/src"]
+packages = ["src/xai"]
 
 
 [tool.ruff]
@@ -138,7 +138,7 @@ addopts = "--import-mode=importlib"
 
 [tool.coverage.run]
 parallel = true
-source = ["src/src"]
+source = ["src/xai"]
 omit = [
     "tests/*",
     "*/__init__.py",
