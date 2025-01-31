@@ -3,7 +3,7 @@ name: hollfelder
 channels:
   - pytorch
   - conda-forge
-  - defaults
+  - nodefaults
   
 dependencies:
   - python=3.11
