@@ -89,7 +89,7 @@ def main(
     df.sort_values(by="nham", inplace=True)
 
     # ... save to csv
-    df.to_csv(os.path.join(out_dir, "SrIRED_CHX_CPA_characterisation_data.csv"))
+    df.to_csv(os.path.join(out_dir, "srired_chx_cpa_characterisation_data.csv"))
 
 
 if __name__ == "__main__":
