@@ -171,3 +171,4 @@ dev.py
 version.py
 shared
 .project
+.DS_Store

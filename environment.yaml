@@ -21,7 +21,6 @@ dependencies:
   - pandas
   - scipy
   - biotite
-  - openpyxl
 
   # Visualization
   - matplotlib
@@ -43,3 +42,6 @@ dependencies:
     - python-dotenv
     - commitizen
     - openpyxl
+    - pyarrow
+    - logomaker
+    - matplotlib-venn
