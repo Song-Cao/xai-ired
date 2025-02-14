@@ -6,9 +6,11 @@ import dotenv
 dotenv.load_dotenv()
 
 PROJECT_PATH = os.getenv(
-    "PROJECT_PATH", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    "PROJECT_PATH",
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
 DATA_PATH = os.getenv("DATA_PATH", os.path.join(PROJECT_PATH, "data"))
+SHARED_PATH = os.getenv("SHARED_PATH", os.path.join(PROJECT_PATH, "outputs", "shared"))
 
 DICT_THREE_TO_ONE: Final[dict[str, str]] = {
     "ALA": "A",
