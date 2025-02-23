@@ -12,7 +12,7 @@ PROJECT_PATH = os.getenv(
 DATA_PATH = os.getenv("DATA_PATH", os.path.join(PROJECT_PATH, "data"))
 SHARED_PATH = os.getenv("SHARED_PATH", os.path.join(PROJECT_PATH, "outputs", "shared"))
 
-DICT_THREE_TO_ONE: Final[dict[str, str]] = {
+AA_CODE_TO_LETTER: Final[dict[str, str]] = {
     "ALA": "A",
     "CYS": "C",
     "ASP": "D",
@@ -44,6 +44,21 @@ Reference:
     - Biotite: https://github.com/biotite-dev/biotite/blob/v0.41.0/src/biotite/sequence/seqtypes.py#L348-L556
 """
 
+NA_CODE_TO_LETTER: Final[dict[str, str]] = {
+    "DA": "A",
+    "DC": "C",
+    "DG": "G",
+    "DT": "T",
+    "DN": "N",
+    "A": "A",
+    "C": "C",
+    "G": "G",
+    "T": "T",
+    "U": "U",
+    "N": "N",
+}
+
+
 STANDARD_AA: Final[tuple[str, ...]] = tuple(
     sorted(
         [
@@ -70,17 +85,27 @@ STANDARD_AA: Final[tuple[str, ...]] = tuple(
         ]
     )
 )
-"""Tuple of the CCD codes for the standard 20 amino acids, alphabetically sorted by their three-letter CCD codes."""
+"""Tuple of the CCD codes for the standard 20 amino acids, alphabetically sorted by their CCD codes."""
 
 STANDARD_AA_ONE_LETTER: Final[tuple[str, ...]] = tuple(
-    map(DICT_THREE_TO_ONE.get, STANDARD_AA)
+    map(AA_CODE_TO_LETTER.get, STANDARD_AA)
 )
-"""Tuple of the one-letter symbols for the standard 20 amino acids, alphabetically sorted by their three-letter CCD codes."""
+"""Tuple of the one-letter symbols for the standard 20 amino acids, alphabetically sorted by their CCD codes."""
 
 STANDARD_RNA: Final[tuple[str, ...]] = tuple(sorted(["A", "C", "G", "U"]))
 """Tuple of the CCD codes for the standard 4 RNA nucleotides. These happen to be the same as the one-letter symbols."""
 
+STANDARD_DNA: Final[tuple[str, ...]] = tuple(sorted(["DA", "DC", "DG", "DT"]))
+"""Tuple of the CCD codes for the standard 4 DNA nucleotides. These happen to be the same as the one-letter symbols."""
+
+STANDARD_DNA_ONE_LETTER: Final[tuple[str, ...]] = tuple(
+    map(NA_CODE_TO_LETTER.get, STANDARD_DNA)
+)
+"""Tuple of the one-letter symbols for the standard 4 DNA nucleotides, alphabetically sorted by their CCD codes."""
 
 STANDARD_AA_ONE_LETTER: Final[tuple[str, ...]] = tuple(
-    [DICT_THREE_TO_ONE.get(aa) for aa in STANDARD_AA]
+    [AA_CODE_TO_LETTER.get(aa) for aa in STANDARD_AA]
 )
+
+SRIRED_WT_SEQ: Final[str] = "MRDTDVTVLGLGLMGQALAGAFLKDGHATTVWNRSEGKAGQLAEQGAVLASSARDAAEASPLVVVCVSDHAAVRAVLDPLGDVLAGRVLVNLTSGTSEQARATAEWAAERGITYLDGAIMAIPQVVGTADAFLLYSGPEAAYEAHEPTLRSLGAGTTYLGADHGLSSLYDVALLGIMWGTLNSFLHGAALLGTAKVEATTFAPFANRWIEAVTGFVSAYAGQVDQGAYPALDATIDTHVATVDHLIHESEAAGVNTELPRLVRTLADRALAGGQGGLGYAAMIEQFRSPS"
+"""The wildtype amino acid sequence for SrIRED"""

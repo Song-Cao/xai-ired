@@ -6,15 +6,16 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from math import comb
-
+from typing import Literal
 import numpy as np
 
-from xai.constants import STANDARD_AA_ONE_LETTER
+from xai.constants import STANDARD_AA_ONE_LETTER, STANDARD_DNA_ONE_LETTER
 
 AA_PATTERN = f"[{''.join(STANDARD_AA_ONE_LETTER)}*-]"
+DNA_PATTERN = f"[{''.join(STANDARD_DNA_ONE_LETTER)}*-]"
 SEP_PATTERN = r"[\s,;]+"
-MUTATION_PATTERN = re.compile(AA_PATTERN + r"\d+" + AA_PATTERN)
-
+AA_MUTATION_PATTERN = re.compile(AA_PATTERN + r"\d+" + AA_PATTERN)
+DNA_MUTATION_PATTERN = re.compile(DNA_PATTERN + r"\d+" + DNA_PATTERN)
 
 @dataclass
 class Mutation:
@@ -22,37 +23,39 @@ class Mutation:
     Mutation counting is 0-indexed internally to reduce errors,
     but the printout is 1-indexed for consistency with the standard mutation
     numbering scheme.
+    (Currently only represents substitution mutations)
     """
 
-    pos: int
-    to_seq: str
-    from_seq: str = None
-    type: str = "substitution"
+    _pos0: int
+    _to: str
+    _from: str = None
 
     @property
     def name(self) -> str:
-        if self.type == "substitution":
-            # +1 to make it 1-indexed
-            return f"{self.from_seq}{self.pos + 1}{self.to_seq}"
+        # +1 to make it 1-indexed
+        return f"{self._from}{self._pos0 + 1}{self._to}"
 
     def validate(self) -> None:
-        if self.type == "substitution":
-            assert len(self.from_seq) == 1, (
-                "Substitution mutation from_seq must be length 1"
-            )
-            assert len(self.to_seq) == 1, (
-                "Substitution mutation to_seq must be length 1"
-            )
-            assert self.from_seq != self.to_seq, (
-                "Mutation from_seq and to_seq are the same"
-            )
-            assert self.pos >= 0, "Mutation position must be >= 0"
-        else:
-            raise NotImplementedError
+        assert len(self._from) == 1, (
+            "Substitution mutation from_seq must be length 1"
+        )
+        assert len(self._to) == 1, (
+            "Substitution mutation to_seq must be length 1"
+        )
+        assert self._from != self._to, (
+            "Mutation from_seq and to_seq are the same"
+        )
+        assert self._pos0 >= 0, "Mutation position must be >= 0"
+
 
     @staticmethod
-    def from_str(mutation_str: str) -> Mutation:
-        match = MUTATION_PATTERN.match(mutation_str)
+    def from_str(mutation_str: str, validate: bool = True, type: Literal["aa", "na"] = "aa") -> Mutation:
+        if type == "aa":
+            match = AA_MUTATION_PATTERN.match(mutation_str)
+        elif type == "na":
+            match = NA_MUTATION_PATTERN.match(mutation_str)
+        else:
+            raise ValueError(f"Invalid mutation type: {type}")
         assert match, f"Invalid mutation string {mutation_str}"
 
         # Extract the entire string and split it into components
@@ -61,14 +64,15 @@ class Mutation:
         to_seq = full_str[-1]
         pos = int(full_str[1:-1]) - 1  # -1 bc. string notation is 1-indexed
 
-        mut = Mutation(pos=pos, from_seq=from_seq, to_seq=to_seq)
-        mut.validate()
+        mut = Mutation(_pos0=pos, _from=from_seq, _to=to_seq)
+        if validate:
+            mut.validate()
         return mut
 
     def invert(self) -> Mutation:
-        if not self.type == "substitution":
+        if not self._type == "substitution":
             raise NotImplementedError
-        return Mutation(pos=self.pos, from_seq=self.to_seq, to_seq=self.from_seq)
+        return Mutation(_pos0=self._pos0, _from=self._to, _to=self._from)
 
     def __eq__(self, other: Mutation) -> bool:
         if isinstance(other, Mutation):
@@ -91,7 +95,7 @@ class Mutation:
 
 class Variant:
     def __init__(self, mutations: Sequence[Mutation]) -> None:
-        self.mutations = sorted(mutations, key=lambda x: x.pos)
+        self.mutations = sorted(mutations, key=lambda x: x._pos0)
 
     @property
     def is_wildtype(self) -> bool:
@@ -105,12 +109,12 @@ class Variant:
         for mutation in self.mutations:
             if validate:
                 mutation.validate()
-                if wildtype[mutation.pos] != mutation.from_seq:
+                if wildtype[mutation._pos0] != mutation._from:
                     raise ValueError(
-                        f"Position {mutation.pos} is {wildtype[mutation.pos]} and not {mutation.from_seq} in wildtype sequence"
+                        f"Position {mutation._pos0} is {wildtype[mutation._pos0]} and not {mutation._from} in wildtype sequence"
                     )
-            if mutation.type == "substitution":
-                seq = seq[: mutation.pos] + mutation.to_seq + seq[mutation.pos + 1 :]
+            if mutation._type == "substitution":
+                seq = seq[: mutation._pos0] + mutation._to + seq[mutation._pos0 + 1 :]
             else:
                 raise NotImplementedError(
                     "Only substitution mutations currently supported."
@@ -127,10 +131,10 @@ class Variant:
 
     @staticmethod
     def from_mutated_seq(sequence: str, wildtype: str) -> Variant:
-        return parse_variant(sequence, wildtype)
+        return parse(sequence, wildtype)
 
     @staticmethod
-    def from_str(variant_str: str) -> Variant:
+    def from_str(variant_str: str, type: Literal["aa", "na"] = "aa") -> Variant:
         # ... standardize
         variant_str = variant_str.strip().upper()
 
@@ -141,7 +145,7 @@ class Variant:
 
         # ... case 1: mutation
         mutations = re.split(rf"\s*{SEP_PATTERN}\s*", variant_str)
-        mutations = [Mutation.from_str(m) for m in mutations]
+        mutations = [Mutation.from_str(m, type=type) for m in mutations]
         return Variant(mutations)
 
     def invert(self) -> Variant:
@@ -175,7 +179,7 @@ class Variant:
         return str(self) >= str(other)
 
 
-def parse_variant(sequence: str, wildtype: str) -> Variant:
+def parse(sequence: str, wildtype: str) -> Variant:
     assert len(sequence) == len(wildtype), (
         "Sequence and wildtype must be the same length. INDELS not yet supported."
     )
@@ -253,9 +257,9 @@ def generate_double_mutants_from_single_mutants(
         else:
             raise ValueError(f"Unrecognised mutant type: {type(mutant)}")
 
-        if mutant.pos not in single_mutant_dict:
-            single_mutant_dict[mutant.pos] = []
-        single_mutant_dict[mutant.pos].append(mutant)
+        if mutant._pos0 not in single_mutant_dict:
+            single_mutant_dict[mutant._pos0] = []
+        single_mutant_dict[mutant._pos0].append(mutant)
 
     variants = []
     positions = sorted(single_mutant_dict.keys())
