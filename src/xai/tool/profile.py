@@ -4,6 +4,8 @@ import numpy as np
 def get_consensus_seq(seqs: np.ndarray, profile: np.ndarray | None = None) -> str:
     """Compute the consensus sequence of a set of one-letter sequences.
 
+    WARNING! This assumes that the sequences are all of the same length or alternatively aligned with gaps/insertions.
+
     Returns a byte array of the consensus sequence.
     """
     if profile is None:
@@ -16,6 +18,8 @@ def get_consensus_seq(seqs: np.ndarray, profile: np.ndarray | None = None) -> st
 
 def get_sequence_profile(seqs: np.ndarray) -> np.ndarray:
     """Compute the sequence profile of a set of one-letter sequences.
+
+    WARNING! This assumes that the sequences are all of the same length or alternatively aligned with gaps/insertions.
 
     Returns a tuple of the mode and the unique counts of the sequences.
     """

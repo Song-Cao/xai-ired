@@ -45,3 +45,4 @@ dependencies:
     - pyarrow
     - logomaker
     - matplotlib-venn
+    - pyarrow
