@@ -1,9 +1,10 @@
-import numpy as np
 import biotite.sequence as seq
+import numpy as np
 from biotite.sequence import NucleotideSequence
 
 HUMAN_CODON_TABLE = seq.CodonTable.load("Standard")
 BACTERIAL_CODON_TABLE = seq.CodonTable.load("Bacterial, Archaeal and Plant Plastid")
+
 
 def translate(
     nt_seqs: np.ndarray,

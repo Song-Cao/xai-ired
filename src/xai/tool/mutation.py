@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from math import comb
 from typing import Literal
+
 import numpy as np
 
 from xai.constants import STANDARD_AA_ONE_LETTER, STANDARD_DNA_ONE_LETTER
@@ -16,6 +17,7 @@ DNA_PATTERN = f"[{''.join(STANDARD_DNA_ONE_LETTER)}*-]"
 SEP_PATTERN = r"[\s,;]+"
 AA_MUTATION_PATTERN = re.compile(AA_PATTERN + r"\d+" + AA_PATTERN)
 DNA_MUTATION_PATTERN = re.compile(DNA_PATTERN + r"\d+" + DNA_PATTERN)
+
 
 @dataclass
 class Mutation:
@@ -36,24 +38,19 @@ class Mutation:
         return f"{self._from}{self._pos0 + 1}{self._to}"
 
     def validate(self) -> None:
-        assert len(self._from) == 1, (
-            "Substitution mutation from_seq must be length 1"
-        )
-        assert len(self._to) == 1, (
-            "Substitution mutation to_seq must be length 1"
-        )
-        assert self._from != self._to, (
-            "Mutation from_seq and to_seq are the same"
-        )
+        assert len(self._from) == 1, "Substitution mutation from_seq must be length 1"
+        assert len(self._to) == 1, "Substitution mutation to_seq must be length 1"
+        assert self._from != self._to, "Mutation from_seq and to_seq are the same"
         assert self._pos0 >= 0, "Mutation position must be >= 0"
 
-
     @staticmethod
-    def from_str(mutation_str: str, validate: bool = True, type: Literal["aa", "na"] = "aa") -> Mutation:
+    def from_str(
+        mutation_str: str, validate: bool = True, type: Literal["aa", "na"] = "aa"
+    ) -> Mutation:
         if type == "aa":
             match = AA_MUTATION_PATTERN.match(mutation_str)
         elif type == "na":
-            match = NA_MUTATION_PATTERN.match(mutation_str)
+            match = DNA_MUTATION_PATTERN.match(mutation_str)
         else:
             raise ValueError(f"Invalid mutation type: {type}")
         assert match, f"Invalid mutation string {mutation_str}"
