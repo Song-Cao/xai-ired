@@ -1,9 +1,11 @@
 import matplotlib.pyplot as plt
-import seaborn as sns
-from scipy import stats
 import numpy as np
+from scipy import stats
 
-def plot_replica_count_correlation(df, sources: list[str], avg: str | list[str] | dict[str, dict] = None):
+
+def plot_replica_count_correlation(
+    df, sources: list[str], avg: str | list[str] | dict[str, dict] = None
+):
     if isinstance(avg, str):
         avg = {avg: {}}
     elif isinstance(avg, list):
@@ -42,14 +44,16 @@ def plot_replica_count_correlation(df, sources: list[str], avg: str | list[str] 
                         kwargs["color"] = kwargs.get("color", "gray")
                         ax2.plot(
                             range(len(counts)),
-                            np.cumsum(df[avg_col + "_frac"].values) / np.sum(df[avg_col + "_frac"].values),
+                            np.cumsum(df[avg_col + "_frac"].values)
+                            / np.sum(df[avg_col + "_frac"].values),
                             drawstyle="steps-post",
                             label=avg_col,
                             **kwargs,
                         )
                 ax2.plot(
                     range(len(counts)),
-                    np.cumsum(df[source1 + "_frac"].values) / np.sum(df[source1 + "_frac"].values),
+                    np.cumsum(df[source1 + "_frac"].values)
+                    / np.sum(df[source1 + "_frac"].values),
                     drawstyle="steps-post",
                     color="r",
                 )

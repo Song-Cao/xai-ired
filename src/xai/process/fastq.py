@@ -1,9 +1,11 @@
 import gzip
-from biotite.sequence.io import fastq
 from typing import Literal
+
 import numpy as np
 import pandas as pd
+from biotite.sequence.io import fastq
 from tqdm.auto import tqdm
+
 
 def read_fastq(
     file_path: str,
