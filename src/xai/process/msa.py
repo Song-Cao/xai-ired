@@ -127,6 +127,7 @@ def parse_a3m(
 def plot_msa(
     alignment: align.Alignment,
     selection: np.ndarray = None,
+    box_pos0: np.ndarray = None,
     figsize: tuple = None,
     target_sequences: int = 50,
     **plot_alignment_type_kwargs,
@@ -138,6 +139,7 @@ def plot_msa(
         alignment: A biotite Alignment object containing the aligned sequences
         selection: Numpy array of indices to select from the alignment. If None,
                    automatically selects ~50 sequences evenly distributed.
+        box_pos0: Numpy array of positions to draw a box around. 0-indexed.
         figsize: Tuple of (width, height) for the figure. If None, size is automatically
                  calculated based on alignment dimensions.
         spacing: Spacing between rows in the alignment visualization
@@ -189,6 +191,10 @@ def plot_msa(
         show_line_position=True,
         **plot_alignment_type_kwargs,
     )
+
+    if box_pos0 is not None:
+        for pos in box_pos0:
+            ax.axvspan(pos, pos + 1, edgecolor="red", fill=False)
 
     # Configure layout and ticks
     fig.tight_layout()
