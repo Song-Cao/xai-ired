@@ -67,8 +67,6 @@ class Mutation:
         return mut
 
     def invert(self) -> Mutation:
-        if not self._type == "substitution":
-            raise NotImplementedError
         return Mutation(_pos0=self._pos0, _from=self._to, _to=self._from)
 
     def __eq__(self, other: Mutation) -> bool:
@@ -110,12 +108,7 @@ class Variant:
                     raise ValueError(
                         f"Position {mutation._pos0} is {wildtype[mutation._pos0]} and not {mutation._from} in wildtype sequence"
                     )
-            if mutation._type == "substitution":
-                seq = seq[: mutation._pos0] + mutation._to + seq[mutation._pos0 + 1 :]
-            else:
-                raise NotImplementedError(
-                    "Only substitution mutations currently supported."
-                )
+            seq = seq[: mutation._pos0] + mutation._to + seq[mutation._pos0 + 1 :]
         return seq
 
     def __str__(self) -> str:
