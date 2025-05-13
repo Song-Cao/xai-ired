@@ -11,15 +11,7 @@ from esm.models.esmc import ESMC
 from tqdm.auto import tqdm
 
 from xai.constants import DATA_PATH
-
-
-def get_device(allowed_accelerators: set[str] = {"cuda", "mps"}) -> torch.device:
-    if torch.cuda.is_available() and "cuda" in allowed_accelerators:
-        return torch.device("cuda")
-    elif torch.backends.mps.is_available() and "mps" in allowed_accelerators:
-        return torch.device("mps")
-    else:
-        return torch.device("cpu")
+from xai.tool.torch_utils import get_device
 
 
 def load_model(device: torch.device | None = None) -> ESMC:
@@ -44,10 +36,10 @@ class EmbeddingProcessor:
     def __init__(self, model, batch_size: int = 32, pin_batch_size: int = None):
         """
         Initialize the embedding processor.
-        
+
         Args:
             model: The ESM model to use for generating embeddings
-            batch_size: Number of sequences to process in each batch. This should be 
+            batch_size: Number of sequences to process in each batch. This should be
                 set based on the GPU memory available.
             pin_batch_size: Size of pinned memory buffer for faster GPU transfers.
                             If None, no pinned memory is used.
@@ -56,7 +48,9 @@ class EmbeddingProcessor:
         self.device = model.device
         self.batch_size = batch_size
         self.pin_batch_size = pin_batch_size
-        self.use_pinned_memory = pin_batch_size is not None and self.device.type == "cuda"
+        self.use_pinned_memory = (
+            pin_batch_size is not None and self.device.type == "cuda"
+        )
 
         # These will be initialized when we know the shapes
         self.output_cpu_buffer = None
@@ -88,16 +82,16 @@ class EmbeddingProcessor:
     ) -> torch.Tensor:
         """
         Process a single batch of sequences and return embeddings.
-        
+
         Args:
             batch: List of protein sequences to embed
             return_numpy: Whether to return NumPy array (True) or torch tensor (False)
-            
+
         Returns:
             Embeddings for the batch as torch.Tensor or np.ndarray
         """
         batch_size = len(batch)
-        
+
         with (
             torch.no_grad(),
             torch.autocast(
@@ -123,12 +117,12 @@ class EmbeddingProcessor:
         # Explicit memory management
         if self.device.type == "cuda":
             torch.cuda.synchronize()  # Ensure GPU operations are complete
-            
+
         # Convert to numpy if requested
         if return_numpy:
             embeddings = embeddings.to(torch.float32).numpy()
             embeddings = np.ascontiguousarray(embeddings)
-            
+
         return embeddings
 
     def get_embeddings(
@@ -136,11 +130,11 @@ class EmbeddingProcessor:
     ) -> torch.Tensor:
         """
         Get embeddings for sequences.
-        
+
         Args:
             sequences: List of protein sequences
             show_progress: Whether to show a progress bar
-                            
+
         Returns:
             Tensor containing embeddings for all sequences
         """
@@ -179,7 +173,7 @@ class EmbeddingProcessor:
     ) -> str:
         """
         Stream embeddings directly to an HDF5 file without storing all in memory.
-        
+
         Args:
             sequences: List of protein sequences
             headers: List of identifiers for each sequence
@@ -188,34 +182,34 @@ class EmbeddingProcessor:
             compression: Compression method for HDF5 (e.g., 'gzip', 'lzf')
             compression_opts: Compression level (for gzip)
             dtype: NumPy data type to store embeddings
-                            
+
         Returns:
             Path to the created HDF5 file
         """
         if len(sequences) != len(headers):
             raise ValueError("Number of sequences and headers must match")
-            
+
         self.model.eval()
-        
+
         # Create directory if it doesn't exist
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        
+
         # Create iterator with optional progress bar
         batches = list(batch_sequences(sequences, self.batch_size))
         headers_batches = list(batch_sequences(headers, self.batch_size))
-        
+
         # Initialize buffers with the first batch if not already done
         if self.embedding_dim is None and batches:
             self._initialize_buffers(batches[0])
-            
+
         # Convert headers to byte strings for h5py
         headers_bytes = np.array(headers, dtype="S")
-            
+
         # Create the HDF5 file and datasets
         with h5py.File(output_path, "w") as h5f:
             # Store headers
             h5f.create_dataset("headers", data=headers_bytes)
-            
+
             # Create dataset for embeddings
             embedding_shape = (len(sequences), self.max_seq_len, self.embedding_dim)
             embeddings_dset = h5f.create_dataset(
@@ -224,28 +218,35 @@ class EmbeddingProcessor:
                 dtype=dtype,
                 chunks=(min(100, len(sequences)), self.max_seq_len, self.embedding_dim),
                 compression=compression,
-                compression_opts=compression_opts
+                compression_opts=compression_opts,
             )
-            
+
             # Process batches and write directly to HDF5
-            iterator = tqdm(enumerate(zip(batches, headers_batches)), total=len(batches)) if show_progress else enumerate(zip(batches, headers_batches))
-            
+            iterator = (
+                tqdm(
+                    enumerate(zip(batches, headers_batches, strict=False)),
+                    total=len(batches),
+                )
+                if show_progress
+                else enumerate(zip(batches, headers_batches, strict=False))
+            )
+
             for batch_idx, (batch, _) in iterator:
                 # Calculate indices for this batch
                 start_idx = batch_idx * self.batch_size
                 end_idx = start_idx + len(batch)
-                
+
                 # Process the batch and convert to numpy
                 batch_embeddings = self._process_batch(batch, return_numpy=True)
-                
+
                 # Write directly to the HDF5 dataset
                 embeddings_dset[start_idx:end_idx] = batch_embeddings
-                
+
                 # Explicit cleanup
                 del batch_embeddings
                 if self.device.type == "cuda":
                     torch.cuda.empty_cache()
-                    
+
         # Final cleanup
         gc.collect()
         return output_path
@@ -257,7 +258,9 @@ if __name__ == "__main__":
     model = load_model()
 
     # Example with a few sequences
-    ff = fasta.FastaFile.read(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_variants_aa.fasta"))
+    ff = fasta.FastaFile.read(
+        os.path.join(DATA_PATH, "processed", "srired_chx_cpa_variants_aa.fasta")
+    )
     seqs = [str(ff[header]) for header in ff._entries]
     headers = list(ff._entries)
 
@@ -302,7 +305,7 @@ if __name__ == "__main__":
         output_path=h5_path,
     )
     print(f"Saved embeddings to {output_path}")
-    
+
     # For loading:
     # from xai.tool.h5 import H5EmbeddingStore
     # embeddings = H5EmbeddingStore(h5_path)

@@ -19,6 +19,8 @@ def attempt(default_value: Any = None) -> Callable:
         def wrapper(*args, **kwargs) -> Any:
             try:
                 return func(*args, **kwargs)
+            except KeyboardInterrupt as e:
+                raise e
             except Exception:
                 return default_value
 
