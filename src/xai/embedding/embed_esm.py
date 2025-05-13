@@ -294,7 +294,7 @@ if __name__ == "__main__":
 
     # Example 2: Stream directly to HDF5 (memory efficient for large datasets)
     h5_path = os.path.join(
-        DATA_PATH, "processed", "embeddings_srired_chx_cpa_esmc_300m_streamed2.h5"
+        DATA_PATH, "processed", "embeddings_srired_chx_cpa_esmc_300m.h5"
     )
     output_path = processor.stream_embeddings_to_h5(
         sequences=seqs,
