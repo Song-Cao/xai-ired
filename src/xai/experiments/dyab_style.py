@@ -25,6 +25,12 @@ def embed(seqs: list[str]) -> torch.Tensor:
         [torch.as_tensor(embeddings[v], dtype=torch.float32) for v in variants]
     )
 
+def embed_variants(variants: list[mutation.Variant]) -> torch.Tensor:
+    if not all(v in embeddings for v in variants):
+        raise NotImplementedError("Fresh embeddings needed....")
+    return torch.stack(
+        [torch.as_tensor(embeddings[v], dtype=torch.float32) for v in variants]
+    )
 
 if __name__ == "__main__":
     esmc_h5_path = os.path.join(
@@ -129,8 +135,8 @@ if __name__ == "__main__":
     error_model = DimsumErrorModel(
         n_bootstraps=100,
         n_samples_per_bootstrap=10_000,
-        input_regularization=1e-6,
-        output_regularization=1e-5,
+        input_regularization=1e-4,
+        output_regularization=1e-4,
         # optimizer="L-BFGS-B",
     )
     error_model.fit(fitness_mat, s0_count_mat, s1_count_mat, nham_mat)
@@ -141,8 +147,36 @@ if __name__ == "__main__":
         get_nr_matrix(_df_error_model, "s0_count"),
         get_nr_matrix(_df_error_model, "s1_count"),
     )
+
+    #%%  
+    # ... combine fitness scores
+    fitness_all = get_nr_matrix(df, "fitness_norm").clip(-10)
+    std_pred_all = error_model.predict(
+        # ... add pseudo-count to avoid division by zero
+        get_nr_matrix(df, "s0_count").fillna(0),
+        get_nr_matrix(df, "s1_count").fillna(0) + 1,
+    )
+    _isnan = fitness_all.isna()
+    nominator = (fitness_all / std_pred_all ** 2).sum(axis=1)
+    divisor = (std_pred_all ** (-2)).where(~_isnan).sum(axis=1)
+    replica_correction = _isnan.sum(axis=1) * 0.5
+    fitness_combined = nominator / divisor
+    std_combined = 1 / np.sqrt(divisor) + replica_correction
+
+    # %% Plot error model results
     import matplotlib.gridspec as gridspec
     from scipy import stats
+
+    plt.figure(figsize=(8, 6))
+    scatter = plt.scatter(fitness_combined, fitness_all.mean(axis=1), c=std_combined, cmap='viridis', alpha=0.6)
+    plt.plot([-5, 5], [-5, 5], 'k--', label='y=x')
+    plt.colorbar(scatter, label='Standard deviation')
+    plt.xlabel('Combined fitness')
+    plt.ylabel('Mean fitness')
+    plt.title('Combined fitness vs Mean fitness')
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.show()
 
     # Calculate metrics for all plots
     poisson_std = (1 / s0_count_mat + 1 / s1_count_mat).mean(axis=1)
@@ -185,6 +219,46 @@ if __name__ == "__main__":
 
     plt.tight_layout()
     plt.show()
+
+    # Display outliers
+    outliers = fitness_all[(fitness_combined > 1) & (fitness_all.mean(axis=1) < -1)]
+    if not outliers.empty:
+        # outliers["s0_count"] = s0_count_mat[outliers.index]
+        # outliers["s1_count"] = s1_count_mat[outliers.index]
+        outliers["fitness_mean"] = fitness_all.mean(axis=1)
+        outliers["fitness_combined"] = fitness_combined[outliers.index]
+        outliers["std_combined"] = std_combined[outliers.index]
+        outliers["fitness_diff"] = fitness_all.mean(axis=1) - fitness_combined
+        outliers = outliers.sort_values("fitness_diff", ascending=False)
+        print("\nOutliers (high combined fitness but low mean fitness):")
+        print(outliers)
+
+
+    #%% Create training data
+    df_model= df.groupby(["aa_variant", "aa_nham", "round", "has_s0_in_all_replica", "has_s1_in_all_replica"]).agg({"replica": "unique"}).sort_values(["aa_nham", "aa_variant"]).reset_index().set_index("aa_variant")
+    df_model["fitness_combined"] = fitness_combined
+    df_model["std_combined"] = std_combined
+    df_model["fitness_mean"] = fitness_all.mean(axis=1)
+    df_model["fitness_diff"] = fitness_all.mean(axis=1) - fitness_combined
+    df_model
+
+    #%% Plot a histogram of fitness_combined
+    plt.figure(figsize=(8, 6))
+    plt.hist(df_model["fitness_combined"], bins=50, edgecolor='black')
+    plt.xlabel('Fitness combined')
+    plt.ylabel('Frequency')
+    plt.title('Histogram of fitness combined')
+    plt.show()
+
+    #%% Split into train - test based on aa_nham (aa_nham <= 2: train, aa_nham > 2: test)
+    df_train = df_model[df_model["aa_nham"] <= 2]
+    df_val = df_model[df_model["aa_nham"] > 2]
+
+    #%% Make simple CNN and train 
+
+
+
+    #%%
 
 # %%
 #     # ... get standard deviation of wildtype enrichment between replica to add to total variance later
