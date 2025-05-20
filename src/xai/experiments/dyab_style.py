@@ -3,10 +3,9 @@ import os
 import numpy as np
 import pandas as pd
 import torch
-from scipy.optimize import minimize
 
 from xai.constants import DATA_PATH, SRIRED_WT_SEQ
-from xai.experiments.dimsum import ReplicateNormalizer
+from xai.experiments.dimsum import DimsumErrorModel, ReplicateNormalizer
 from xai.tool import mutation
 from xai.tool.h5 import H5EmbeddingStore
 
@@ -81,236 +80,231 @@ if __name__ == "__main__":
 
     # ... perform scale & shift for all non-na & non-inf values
     normalizer_model_filter = "has_s0_in_all_replica & has_s1_in_all_replica"
-    replica_normalizer = ReplicateNormalizer(anchor_replicate=0)
+    replica_normalizer = ReplicateNormalizer(anchor_replicate=0, center_wt=True)
     _df = get_nr_matrix(df.query(normalizer_model_filter), "fitness_raw")
     _data_matrix = _df.values
     _wt_mask = _df.index.str.startswith("WT")
-    replica_normalizer.fit(_data_matrix, _wt_mask)
+    replica_normalizer.fit(_data_matrix, wt_mask=_wt_mask)
     df["fitness_norm"] = df.apply(
         lambda x: replica_normalizer.transform_single(
             x["fitness_raw"], x["replica"] - 1
         ),
         axis=1,
     )
+    df["fitness_norm_std"] = df.groupby(["aa_variant"])["fitness_norm"].transform(
+        "std", ddof=1
+    )
+    df["fitness_norm_mean"] = df.groupby(["aa_variant"])["fitness_norm"].transform(
+        np.nanmean
+    )
+    df.groupby(["aa_variant", "aa_nham", "round"]).agg(
+        {"replica": "nunique", "fitness_norm": ["mean", "std"]}
+    )
 
-    # ... get standard deviation of wildtype enrichment between replica to add to total variance later
+    # Show the distribution of fitness_norm for each replicate
+    import matplotlib.pyplot as plt
+
+    for i in range(1, 4):
+        plt.hist(
+            df.query(f"replica == {i} & has_s0_in_all_replica & has_s1_in_all_replica")[
+                "fitness_norm"
+            ],
+            label=f"Replicate {i}",
+            bins=50,
+            alpha=0.5,
+        )
+    plt.legend()
+    plt.show()
+
     error_model_filter = "has_s0_in_all_replica & has_s1_in_all_replica"
-    wt_enrichment_std = (
-        df.query("aa_variant == 'WT'")
-        .apply(lambda x: x.s1_count / x.s0_count, axis=1)
-        .std()
-    )
-    df["fitness_raw_std"] = df.groupby(["aa_variant"])["fitness_raw"].transform("std")
-    df["fitness_norm_std"] = df.groupby(["aa_variant"])["fitness_norm"].transform("std")
-
-    # ... compute count correction
-    # ... wild-type term:
-    var_wt = np.sum(
-        1 / df.query("aa_variant == 'WT'")[["s0_count", "s1_count"]].values, axis=1
-    )
-
-    def get_poisson_count_error(replica_idx, s0_count, s1_count, var_wt, scales=None):
-        if scales is None:
-            replica_scale = 1
-        else:
-            replica_scale = scales[replica_idx]
-        try:
-            return replica_scale * np.sqrt(
-                (1 / s0_count) + (1 / s1_count) + var_wt[replica_idx]
-            )
-        except:
-            return np.nan
-
-    df["sig_count_raw"] = df.apply(
-        lambda x: get_poisson_count_error(
-            x.replica - 1,
-            x["s0_count"],
-            x["s1_count"],
-            var_wt,
-            replica_normalizer.scale_,
-        ),
-        axis=1,
-    )
-
-    # ... prepare data for error model
-    import itertools
-
     _df_error_model = df.query(error_model_filter).copy()
     fitness_mat = get_nr_matrix(_df_error_model, "fitness_norm")
     nham_mat = fitness_mat.index.map(
         _df_error_model.set_index("aa_variant").aa_nham.to_dict()
-    ).values.reshape(-1, 1)
+    ).values
     fitness_mat = fitness_mat.values
     s0_count_mat = get_nr_matrix(_df_error_model, "s0_count").values
     s1_count_mat = get_nr_matrix(_df_error_model, "s1_count").values
-    sig_poisson_mat = get_nr_matrix(_df_error_model, "sig_count_raw").values
-    n_variants, n_replicas = fitness_mat.shape
-    replicate_subsets = []
-    for k in range(2, n_replicas + 1):
-        replicate_subsets.extend(list(itertools.combinations(range(n_replicas), k)))
 
-    def error_model(s0_count, s1_count, s0_scale, s1_scale, offset):
-        s0_count = np.atleast_1d(s0_count)
-        s1_count = np.atleast_1d(s1_count)
-        var_estimate = (s0_scale / s0_count) + (s1_scale / s1_count) + offset
-        return var_estimate
-
-    # ... define objective function
-    def loss(params):
-        params = params.reshape(3, n_replicas)
-
-        loss = 0.0
-        for replica in replicate_subsets:
-            subset_size = len(replica)
-            weight = (
-                np.ones(n_variants)
-                * subset_size
-                / (sig_poisson_mat[:, replica]).mean(axis=1)
-            )
-
-            target_variance = fitness_mat[:, replica].var(axis=1)
-            s0_scale = params[0, replica]
-            s1_scale = params[1, replica]
-            offset = params[2, replica]
-            model_variance = error_model(
-                s0_count_mat[:, replica],
-                s1_count_mat[:, replica],
-                s0_scale,
-                s1_scale,
-                offset,
-            ).mean(axis=1)
-
-            loss += np.sum(weight * (target_variance - model_variance) ** 2)
-
-        return loss
-
-    init_params = np.concatenate(
-        [np.ones(n_replicas), np.ones(n_replicas), np.zeros(n_replicas)]
+    error_model = DimsumErrorModel(
+        n_bootstraps=100,
+        n_samples_per_bootstrap=10_000,
+        input_regularization=1e-6,
+        output_regularization=1e-5,
+        # optimizer="L-BFGS-B",
     )
-    bounds = [(0.1, None)] * 2 * n_replicas + [(None, None)] * n_replicas
-    res = minimize(loss, init_params, method="L-BFGS-B", bounds=bounds)
+    error_model.fit(fitness_mat, s0_count_mat, s1_count_mat, nham_mat)
+    dfo = pd.DataFrame.from_records(error_model.summary_per_bootstrap_)
 
+    # ... plot predicted vs observed std
+    std_pred = error_model.predict(
+        get_nr_matrix(_df_error_model, "s0_count"),
+        get_nr_matrix(_df_error_model, "s1_count"),
+    )
+    import matplotlib.gridspec as gridspec
+    from scipy import stats
+
+    # Calculate metrics for all plots
+    poisson_std = (1 / s0_count_mat + 1 / s1_count_mat).mean(axis=1)
+    observed_std = fitness_mat.std(axis=1, ddof=1)
+    model_std = error_model.predict(s0_count_mat, s1_count_mat).mean(axis=1)
+
+    # Create figure with 3 subplots side by side
+    fig = plt.figure(figsize=(15, 5))
+    gs = gridspec.GridSpec(1, 3)
+
+    # Plot 1: Poisson vs Observed
+    ax1 = plt.subplot(gs[0])
+    ax1.scatter(poisson_std, observed_std, marker=".", color="gray", alpha=0.5)
+    ax1.plot([0, 2.5], [0, 2.5], "k--")
+    r2_1 = stats.pearsonr(poisson_std, observed_std)[0] ** 2
+    spearman_1 = stats.spearmanr(poisson_std, observed_std)[0]
+    ax1.set_title(f"R²={r2_1:.3f}, ρ={spearman_1:.3f}")
+    ax1.set_xlabel("Poisson std")
+    ax1.set_ylabel("Observed std")
+
+    # Plot 2: Poisson vs Model
+    ax2 = plt.subplot(gs[1])
+    ax2.scatter(poisson_std, model_std, marker=".", color="orange", alpha=0.5)
+    ax2.plot([0, 2.5], [0, 2.5], "k--")
+    r2_2 = stats.pearsonr(poisson_std, model_std)[0] ** 2
+    spearman_2 = stats.spearmanr(poisson_std, model_std)[0]
+    ax2.set_title(f"R²={r2_2:.3f}, ρ={spearman_2:.3f}")
+    ax2.set_xlabel("Poisson std")
+    ax2.set_ylabel("Error model std")
+
+    # Plot 3: Model vs Observed
+    ax3 = plt.subplot(gs[2])
+    ax3.scatter(model_std, observed_std, marker=".", alpha=0.5)
+    ax3.plot([0, 2.5], [0, 2.5], "k--")
+    r2_3 = stats.pearsonr(model_std, observed_std)[0] ** 2
+    spearman_3 = stats.spearmanr(model_std, observed_std)[0]
+    ax3.set_title(f"R²={r2_3:.3f}, ρ={spearman_3:.3f}")
+    ax3.set_xlabel("Error model std")
+    ax3.set_ylabel("Observed std")
+
+    plt.tight_layout()
+    plt.show()
 
 # %%
-def fit_dimsum_error_model(
-    df: pd.DataFrame,
-    variant_filter: str,
-    fitness_col="fitness_norm",
-    poisson_col="sig_count_raw",
-    n_boot=0,
-    n_sample=10000,
-    random_state=1603,
-):
-    """Fit DiMSum error model in Python, mirroring the R reference."""
-    work = df.query(variant_filter).copy()
+#     # ... get standard deviation of wildtype enrichment between replica to add to total variance later
+#     error_model_filter = "has_s0_in_all_replica & has_s1_in_all_replica"
+#     wt_enrichment_std = (
+#         df.query("aa_variant == 'WT'")
+#         .apply(lambda x: x.s1_count / x.s0_count, axis=1)
+#         .std()
+#     )
+#     df["fitness_raw_std"] = df.groupby(["aa_variant"])["fitness_raw"].transform("std")
+#     df["fitness_norm_std"] = df.groupby(["aa_variant"])["fitness_norm"].transform("std")
 
-    # ---------- matrices ----------
-    fitness_mat = get_nr_matrix(work, fitness_col).values
-    s0_mat = get_nr_matrix(work, "s0_count").values
-    s1_mat = get_nr_matrix(work, "s1_count").values
-    sig_poisson_mat = get_nr_matrix(work, poisson_col).values  # SD already
+#     # ... compute count correction
+#     # ... wild-type term:
+#     var_wt = np.sum(
+#         1 / df.query("aa_variant == 'WT'")[["s0_count", "s1_count"]].values, axis=1
+#     )
 
-    N, R = fitness_mat.shape
+#     def get_poisson_count_error(replica_idx, s0_count, s1_count, var_wt, scales=None):
+#         if scales is None:
+#             replica_scale = 1
+#         else:
+#             replica_scale = scales[replica_idx]
+#         try:
+#             return replica_scale * np.sqrt(
+#                 (1 / s0_count) + (1 / s1_count) + var_wt[replica_idx]
+#             )
+#         except:
+#             return np.nan
 
-    # ---------- per‑variant factors ----------
-    mean_cbe_sq = (sig_poisson_mat**2).mean(axis=1)  # Ew_i
-    nham_arr = (
-        work.drop_duplicates("aa_variant")
-        .set_index("aa_variant")
-        .loc[get_nr_matrix(work, fitness_col).index, "aa_nham"]
-        .values
-    )
-    nham_counts = pd.Series(nham_arr).value_counts().to_dict()
-    error_model_weighting = np.sqrt(
-        np.maximum(np.vectorize(nham_counts.__getitem__)(nham_arr), np.sqrt(N))
-    )  # Dw_i
+#     df["sig_count_raw"] = df.apply(
+#         lambda x: get_poisson_count_error(
+#             x.replica - 1,
+#             x["s0_count"],
+#             x["s1_count"],
+#             var_wt,
+#             replica_normalizer.scale_,
+#         ),
+#         axis=1,
+#     )
 
-    inv_Ew_Dw = 1.0 / mean_cbe_sq / error_model_weighting  # 1/Ew / Dw
+#     # ... prepare data for error model
+#     import itertools
 
-    # ---------- replicate subsets (k ≥ 2) ----------
-    subsets = [s for k in range(2, R + 1) for s in itertools.combinations(range(R), k)]
+#     _df_error_model = df.query(error_model_filter).copy()
+#     fitness_mat = get_nr_matrix(_df_error_model, "fitness_norm")
+#     nham_mat = fitness_mat.index.map(
+#         _df_error_model.set_index("aa_variant").aa_nham.to_dict()
+#     ).values.reshape(-1, 1)
+#     fitness_mat = fitness_mat.values
+#     s0_count_mat = get_nr_matrix(_df_error_model, "s0_count").values
+#     s1_count_mat = get_nr_matrix(_df_error_model, "s1_count").values
+#     sig_poisson_mat = get_nr_matrix(_df_error_model, "sig_count_raw").values
+#     n_variants, n_replicas = fitness_mat.shape
+#     replicate_subsets = []
+#     for k in range(2, n_replicas + 1):
+#         replicate_subsets.extend(list(itertools.combinations(range(n_replicas), k)))
 
-    # ---------- optimisation function ----------
-    def _optimize_params(fit_fitness, fit_s0, fit_s1, fit_inv_ew_dw):
-        def _loss(theta):
-            theta = theta.reshape(3, R)
-            m_in, m_out, a = theta
-            loss = 0.0
-            for subset in subsets:
-                s = np.array(subset)
-                var_emp = fit_fitness[:, s].var(axis=1, ddof=1)
-                sigma2 = (m_in[s] / fit_s0[:, s] + m_out[s] / fit_s1[:, s] + a[s]).mean(
-                    axis=1
-                )
-                resid2 = (var_emp - sigma2) ** 2
-                # replicate‑subset weight nR (larger subsets contribute more)
-                loss += np.sum(s.size * fit_inv_ew_dw * resid2)
-            # ... regularize m_in to stay similar to each other (L1)
-            loss += np.sum(np.abs(m_in - m_in.mean())) / 2.0
-            # ... regularize m_out to stay similar to each other (L1)
-            loss += np.sum(np.abs(m_out - m_out.mean())) / 2.0
-            return loss
+#     def error_model(s0_count, s1_count, s0_scale, s1_scale, offset):
+#         s0_count = np.atleast_1d(s0_count)
+#         s1_count = np.atleast_1d(s1_count)
+#         var_estimate = (s0_scale / s0_count) + (s1_scale / s1_count) + offset
+#         return var_estimate
 
-        x0 = np.r_[np.ones(R), np.ones(R), np.zeros(R)]
-        bounds = [(1, None)] * (2 * R) + [(0, None)] * R
-        sol = minimize(_loss, x0, bounds=bounds, method="L-BFGS-B")
-        if not sol.success:
-            raise ValueError(f"Optimization failed: {sol.message}")
-        m_in_opt, m_out_opt, a_opt = sol.x.reshape(3, R)
-        return {"m_in": m_in_opt, "m_out": m_out_opt, "a": a_opt}
+#     # ... define objective function
+#     def loss(params):
+#         params = params.reshape(3, n_replicas)
 
-    # ---------- main optimization and bootstrap ----------
-    bootstrap = n_boot > 0
-    rng = np.random.default_rng(random_state)
+#         loss = 0.0
+#         for replica in replicate_subsets:
+#             subset_size = len(replica)
+#             weight = (
+#                 np.ones(n_variants)
+#                 * subset_size
+#                 / (sig_poisson_mat[:, replica]).mean(axis=1)
+#             )
 
-    # First optimize on the whole dataset
-    params = _optimize_params(fitness_mat, s0_mat, s1_mat, inv_Ew_Dw)
+#             target_variance = fitness_mat[:, replica].var(axis=1)
+#             s0_scale = params[0, replica]
+#             s1_scale = params[1, replica]
+#             offset = params[2, replica]
+#             model_variance = error_model(
+#                 s0_count_mat[:, replica],
+#                 s1_count_mat[:, replica],
+#                 s0_scale,
+#                 s1_scale,
+#                 offset,
+#             ).mean(axis=1)
 
-    # Optional bootstrap
-    traces = None
-    if bootstrap:
-        traces = {k: np.zeros((n_boot, R)) for k in params}
-        for b in range(n_boot):
-            # Resample indices with replacement
-            idxs = rng.choice(N, size=min(n_sample, N), replace=True)
+#             loss += np.sum(weight * (target_variance - model_variance) ** 2)
 
-            # Get bootstrapped data
-            boot_fitness = fitness_mat[idxs]
-            boot_s0 = s0_mat[idxs]
-            boot_s1 = s1_mat[idxs]
-            boot_inv_ew_dw = inv_Ew_Dw[idxs]
+#         return loss
 
-            # Fit model on bootstrapped data
-            boot_params = _optimize_params(
-                boot_fitness, boot_s0, boot_s1, boot_inv_ew_dw
-            )
-
-            # Store bootstrap results
-            for k in params:
-                traces[k][b] = boot_params[k]
-
-        # Update parameters with bootstrap mean
-        for k in params:
-            params[k] = traces[k].mean(axis=0)
-
-    return params, traces
+#     init_params = np.concatenate(
+#         [np.ones(n_replicas), np.ones(n_replicas), np.zeros(n_replicas)]
+#     )
+#     bounds = [(0.1, None)] * 2 * n_replicas + [(None, None)] * n_replicas
+#     res = minimize(loss, init_params, method="L-BFGS-B", bounds=bounds)
 
 
-params, traces = fit_dimsum_error_model(df, error_model_filter, n_boot=20)
-print(params)
+# # %%
 
 
-def error_model(s0_count, s1_count, replica_idx):
-    return np.sqrt(
-        (params["m_in"][replica_idx] / s0_count)
-        + (params["m_out"][replica_idx] / s1_count)
-        + params["a"][replica_idx]
-    )
+# params, traces = fit_dimsum_error_model(df, error_model_filter, n_boot=20)
+# print(params)
 
 
-sig1 = error_model(s0_mat[:, 0], s1_mat[:, 0], 0)
-plt.scatter(sig1, fitness_mat.std(axis=1, ddof=1))
-sig2 = error_model(s0_mat[:, 1], s1_mat[:, 1], 1)
-plt.scatter(sig2, fitness_mat.std(axis=1, ddof=1))
-sig3 = error_model(s0_mat[:, 2], s1_mat[:, 2], 2)
-plt.scatter(sig3, fitness_mat.std(axis=1, ddof=1))
+# def error_model(s0_count, s1_count, replica_idx):
+#     return np.sqrt(
+#         (params["m_in"][replica_idx] / s0_count)
+#         + (params["m_out"][replica_idx] / s1_count)
+#         + params["a"][replica_idx]
+#     )
+
+
+# sig1 = error_model(s0_mat[:, 0], s1_mat[:, 0], 0)
+# plt.scatter(sig1, fitness_mat.std(axis=1, ddof=1))
+# sig2 = error_model(s0_mat[:, 1], s1_mat[:, 1], 1)
+# plt.scatter(sig2, fitness_mat.std(axis=1, ddof=1))
+# sig3 = error_model(s0_mat[:, 2], s1_mat[:, 2], 2)
+# plt.scatter(sig3, fitness_mat.std(axis=1, ddof=1))
+
+# %%
