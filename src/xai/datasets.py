@@ -9,7 +9,8 @@ import os
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from xai.constants import DATA_PATH
+from xai.tool import dms, mutation
+from xai.constants import DATA_PATH, SRIRED_WT_SEQ
 
 df_well = pd.read_csv(
     os.path.join(DATA_PATH, "processed", "srired_chx_cpa_characterisation_data.csv")
@@ -591,9 +592,9 @@ for col in count_columns:
         experiment_map[col] = 2
     
     if "input" in col:
-        stage_map[col] = "input"
+        stage_map[col] = 0
     elif "sort" in col:
-        stage_map[col] = "positive"
+        stage_map[col] = 1
 
     if "pop_frac" in col:
         type_map[col] = "population_fraction"
@@ -626,84 +627,89 @@ df_lrdms_counts = (df_lrdms_long
     .reset_index(drop=True)
 
 )
-df_lrdms_counts.to_csv(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_ngs_counts_long_aa.csv"), index=False)
-df_lrdms_fracs = (df_lrdms_long
-    .query("(value > 0.0) & (type == 'population_fraction')")
-    .groupby(["aa_variant", "aa_nham", "experiment", "replica", "stage", "origin", "type"], as_index=False)
-    .agg({"value": "sum", "round": lambda x: ",".join(x.astype(str))})
-    .sort_values(["aa_nham", "experiment", "replica", "stage"])
-    .reset_index(drop=True)
+aa_variant_to_rounds = (df_lrdms_long
+    .query("(value > 0.0) & (type == 'count')")
+    .groupby(["aa_variant"], as_index=True)
+    .agg({"round": lambda x: ",".join(map(str,sorted(set(x))))})
 )
-df_lrdms_fracs.to_csv(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_ngs_fracs_long_aa.csv"), index=False)
+df_lrdms_counts["round"] = df_lrdms_counts["aa_variant"].map(aa_variant_to_rounds["round"])
+df_lrdms_counts.to_csv(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_ngs_counts_long_aa.csv"), index=False)
+
+# df_lrdms_fracs = (df_lrdms_long
+#     .query("(value > 0.0) & (type == 'population_fraction')")
+#     .groupby(["aa_variant", "aa_nham", "experiment", "round", "stage"], as_index=False)
+#     .agg({"value": "mean", "replica": lambda x: ",".join(x.astype(str))})
+#     .sort_values(["aa_nham", "experiment", "round", "stage"])
+#     .rename(columns={"value": "pop_frac"})
+#     .reset_index(drop=True)
+# )
+# df_lrdms_fracs.to_csv(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_ngs_fracs_long_aa.csv"), index=False)
 
 #%%
-# Unpivot the 'stage' column into separate columns
-df_lrdms_counts_wide = df_lrdms_counts.pivot_table(index=['aa_variant', 'aa_nham'], columns=["experiment", "replica", 'stage'], values='value')
-# ...flatten multi-level columns
-df_lrdms_counts_wide.columns = [f"e{col[0]}_r{col[1]}_{col[2]}" for col in df_lrdms_counts_wide.columns.values]
-# ... set all nan values to 0
-df_lrdms_counts_wide = df_lrdms_counts_wide.fillna(0).sort_values("aa_nham")
-# ... calculate the 'raw' log enrichment over WT as (eX_rY_positive / eX_rY_input) / (eX_rY_positive.iloc[0] / eX_rY_input.iloc[0])
-df_lrdms_counts_wide = df_lrdms_counts_wide.reset_index()
+# # Unpivot the 'stage' column into separate columns
+# df_lrdms_counts_wide = df_lrdms_counts.pivot_table(index=['aa_variant', 'aa_nham', 'round'], columns=["experiment", "replica", 'stage'], values='value')
+# # ...flatten multi-level columns
+# df_lrdms_counts_wide.columns = [f"e{col[0]}_r{col[1]}_{col[2]}" for col in df_lrdms_counts_wide.columns.values]
+# # ... set all nan values to 0
+# df_lrdms_counts_wide = df_lrdms_counts_wide.fillna(0).sort_values("aa_nham")
+# # ... calculate the 'raw' log enrichment over WT as (eX_rY_positive / eX_rY_input) / (eX_rY_positive.iloc[0] / eX_rY_input.iloc[0])
+# df_lrdms_counts_wide = df_lrdms_counts_wide.reset_index()
+
+df_lrdms_fitness_wide = dms.to_wide(
+    df_lrdms_counts.rename(columns={"value": "count"}).drop(columns=["origin", "type"]), 
+    id_cols=["aa_variant", "aa_nham", "round"], 
+    column_mapping={"experiment": "e", "replica": "r", "stage": "s"}
+).fillna(0).sort_values(by="aa_nham")
 
 # Calculate enrichment for each experiment and replica
 enrichment_cols = []
 for exp in df_lrdms_counts['experiment'].unique():
     for rep in df_lrdms_counts['replica'].unique():
-        input_col = f"e{exp}_r{rep}_input"
-        positive_col = f"e{exp}_r{rep}_positive"
+        input_col = f"e{exp}_r{rep}_s0_count"
+        positive_col = f"e{exp}_r{rep}_s1_count"
         
         # Check if both columns exist in the dataframe
-        if input_col in df_lrdms_counts_wide.columns and positive_col in df_lrdms_counts_wide.columns:
+        if input_col in df_lrdms_fitness_wide.columns and positive_col in df_lrdms_fitness_wide.columns:
             # Get WT values (assuming first row is WT with lowest aa_nham)
-            wt_idx = df_lrdms_counts_wide['aa_nham'].idxmin()
-            wt_input = df_lrdms_counts_wide.loc[wt_idx, input_col]
-            wt_positive = df_lrdms_counts_wide.loc[wt_idx, positive_col]
+            wt_idx = df_lrdms_fitness_wide['aa_nham'].idxmin()
+            wt_input = df_lrdms_fitness_wide.loc[wt_idx, input_col]
+            wt_positive = df_lrdms_fitness_wide.loc[wt_idx, positive_col]
             wt_ratio = wt_positive / wt_input if wt_input > 0 else 1
             
             # Calculate enrichment relative to WT
-            enrichment_vs_wt = (df_lrdms_counts_wide[positive_col] / df_lrdms_counts_wide[input_col]) / wt_ratio
+            enrichment_vs_wt = (df_lrdms_fitness_wide[positive_col] / df_lrdms_fitness_wide[input_col]) / wt_ratio
             
             # Calculate log enrichment
             log_enrichment_col = f"e{exp}_r{rep}_fitness_raw"
-            df_lrdms_counts_wide[log_enrichment_col] = np.log(enrichment_vs_wt)
+            df_lrdms_fitness_wide[log_enrichment_col] = np.log(enrichment_vs_wt)
+
+# Calculate population fractions for each pool
+count_cols = [col for col in df_lrdms_fitness_wide.columns if 'count' in col]
+for col in count_cols:
+    col_pop_frac = col.replace("_count", "_pop_frac")
+    df_lrdms_fitness_wide[col_pop_frac] = df_lrdms_fitness_wide[col] / df_lrdms_fitness_wide[col].sum()
+
+df_lrdms_fitness_long = dms.to_long(
+    df_lrdms_fitness_wide, 
+    id_cols=['aa_variant', 'aa_nham', 'round'], 
+    prefix_mapping={"e": "experiment", "r": "replica"}
+).sort_values(["aa_nham", "experiment", "replica"]).reset_index(drop=True)
 
 # DimSum style error model (i.e. estimate the error of fitness_raw based on the value of fitness_raw)
 # ... then average based on information content (i.e. inverse variance weighting)
 
-# turn back into long format
-# Identify fitness columns
-fitness_cols = [col for col in df_lrdms_counts_wide.columns if col.endswith('_fitness_raw')]
-
-# Melt the dataframe to convert fitness columns to rows
-df_lrdms_fitness_long = pd.melt(
-    df_lrdms_counts_wide,
-    id_vars=['aa_variant', 'aa_nham'],
-    value_vars=fitness_cols,
-    var_name='condition',
-    value_name='fitness_raw'
-)
-
-# Parse experiment and replica from condition column
-df_lrdms_fitness_long['experiment'] = df_lrdms_fitness_long['condition'].str.extract(r'e(\d+)_r\d+_fitness_raw')
-df_lrdms_fitness_long['replica'] = df_lrdms_fitness_long['condition'].str.extract(r'e\d+_r(\d+)_fitness_raw')
-
-# Drop the condition column as we've extracted the information
-df_lrdms_fitness_long = df_lrdms_fitness_long.drop('condition', axis=1)
-
 # Save to CSV
+df_lrdms_fitness_wide.to_csv(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_ngs_fitness_wide_aa.csv"), index=False)
+df_lrdms_fitness_long.to_csv(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_ngs_fitness_long_aa.csv"), index=False)
 
-
-# Display the result
-df_lrdms_counts_wide
-
+#%%
 # Plot distribution of fitness values
 import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
 
 # Get all fitness columns
-fitness_cols = [col for col in df_lrdms_counts_wide.columns if 'fitness' in col]
+fitness_cols = [col for col in df_lrdms_fitness_wide.columns if 'fitness' in col]
 
 # Extract experiment and replica information from column names
 exp_rep_info = [(col, col.split('_')[0][1:], col.split('_')[1][1:]) for col in fitness_cols]
@@ -712,7 +718,7 @@ replicas = sorted(set([info[2] for info in exp_rep_info]))
 
 # Create data for plotting
 plot_data = pd.melt(
-    df_lrdms_counts_wide,
+    df_lrdms_fitness_wide,
     id_vars=['aa_variant', 'aa_nham'],
     value_vars=fitness_cols,
     var_name='Fitness Metric',
@@ -790,7 +796,7 @@ plt.title('Distribution of Fitness Values Across All Experiments and Replicas')
 plt.xlabel('Fitness Value')
 plt.ylabel('Experiment and Replica')
 # Annotate specific variants of interest
-variants_to_annotate = ['T241A', 'S68P', 'P203Q', "S68P,T241A", "P203Q,T241A", "S68P,P203Q,T241A", "S68P,P203Q,T241A,H244Y"]
+variants_to_annotate = ['T241A', 'S68P', 'P203Q',"S68P,T241A", "P203Q,T241A", "S68P,P203Q,T241A", "S68P,P203Q,T241A,H244Y"]
 
 # Create a color map for variants
 import matplotlib.colors as mcolors
@@ -827,5 +833,23 @@ sns.despine()
 plt.tight_layout()
 plt.show()
 
+# %%
+# Generate sequences
+variants = set(df_well.variant.apply(mutation.Variant.from_str))
+variants = variants.union(set(df_lrdms_fitness_wide.aa_variant.apply(mutation.Variant.from_str)))
+variants = variants.union(set(mutation.generate_single_mutants(SRIRED_WT_SEQ, as_variants=True)))
+variants = list(variants)
+seqs = [v.get_sequence(wildtype=SRIRED_WT_SEQ) for v in variants]
+# %%
+df_lrdms_max = pd.read_csv("/Users/simon/code/hollfelderlab/xai-ired/data/raw/Max_IRED_lrDMS_CHX_CPA_dataset.csv")
+df_lrdms_max.aa_seq = df_lrdms_max.aa_seq.str.rstrip("*")
+df_lrdms_max["aa_len"] = df_lrdms_max["aa_seq"].apply(len)
+df_lrdms_max = df_lrdms_max.query("(Nham_aa > 1) & ~Nham_aa.isna() & ~STOP_readthrough & ~STOP & (aa_len == 290)")
+extra_seqs = df_lrdms_max.aa_seq.unique().tolist()
+seqs = list(set(seqs).union(set(extra_seqs)))
 
+# Save sequences to fasta file
+with open(os.path.join(DATA_PATH, "processed", "srired_chx_cpa_variants_aa.fasta"), "w") as f:
+    for seq in seqs:
+        f.write(f">{mutation.Variant.from_mutated_seq(seq, SRIRED_WT_SEQ)}\n{seq}\n")
 # %%

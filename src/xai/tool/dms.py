@@ -183,7 +183,6 @@ def to_wide2(
     for col in multi_idx:
         # Handle multi-value columns case
         value_name = col[0] if len(value_cols) > 1 else value_cols[0]
-
         # Build the column name using the mapping prefixes
         col_parts = []
         for i, (key, prefix) in enumerate(column_mapping.items()):

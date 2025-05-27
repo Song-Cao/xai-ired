@@ -31,6 +31,7 @@ class Mutation:
     _pos0: int
     _to: str
     _from: str = None
+    _type: Literal["substitution"] = "substitution"
 
     @property
     def name(self) -> str:
