@@ -171,9 +171,9 @@ class Variant:
 
 
 def parse(sequence: str, wildtype: str) -> Variant:
-    assert len(sequence) == len(
-        wildtype
-    ), "Sequence and wildtype must be the same length. INDELS not yet supported."
+    assert len(sequence) == len(wildtype), (
+        "Sequence and wildtype must be the same length. INDELS not yet supported."
+    )
     mutations = []
     for pos in range(len(sequence)):
         if sequence[pos] != wildtype[pos]:
