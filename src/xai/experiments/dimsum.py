@@ -50,6 +50,14 @@ class ReplicateNormalizer(BaseEstimator, TransformerMixin):
             "shift_": self.shift_,
         }
 
+    def get_params(self, deep: bool = False):
+        """Get parameters for this estimator.
+
+        Args:
+            deep: Unused.
+        """
+        return self.params
+
     def fit(
         self,
         X: Float[ArrayLike, "N R"],
