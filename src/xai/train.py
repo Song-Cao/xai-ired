@@ -15,7 +15,9 @@ from loguru import logger
 from tqdm.auto import tqdm
 
 from xai.constants import DATA_PATH, SRIRED_WT_SEQ
-from xai.model.baseline import SimpleTransformer, SimpleTransformerConfig
+from xai.model.baseline import (
+    LinearBaseline,
+)
 from xai.tool import clean, mutation, nested_dict
 from xai.tool.h5 import H5EmbeddingStore
 from xai.tool.torch_utils import Timers, get_device
@@ -36,8 +38,8 @@ if device.type == "cuda":
     compile = True
 
 # %% Jupyter setup
-%load_ext autoreload
-%autoreload 2
+# %load_ext autoreload
+# %autoreload 2
 
 clean.clean()
 
@@ -166,11 +168,13 @@ class PairSampler:
         random_state: int | None = None,
         buffer_size: int = 1_000_000,
         shuffle: bool = True,
+        symmetric: bool = False,
     ):
         self.idxs = idxs
         self.buffer_size = buffer_size
         self.rng = np.random.default_rng(random_state)
         self.shuffle = shuffle
+        self.symmetric = symmetric
 
         # If buffer size is smaller than 10% of the number of pairs, warn
         if self.buffer_size < 0.1 * len(self):
@@ -179,7 +183,9 @@ class PairSampler:
             )
 
     def __len__(self):
-        return len(self.idxs) * (len(self.idxs) - 1) // 2
+        n = len(self.idxs)
+        n_choose_2 = n * (n - 1) // 2
+        return 2 * n_choose_2 if self.symmetric else n_choose_2
 
     def __iter__(self):
         if self.shuffle:
@@ -187,8 +193,13 @@ class PairSampler:
         else:
             idxs = self.idxs
 
+        pair_iter = itertools.combinations(idxs.tolist(), 2)
+        if self.symmetric:
+            swapped_iterator = itertools.combinations(idxs[::-1].tolist(), 2)
+            pair_iter = itertools.chain(pair_iter, swapped_iterator)
+
         buffer = []
-        for pair in itertools.combinations(idxs.tolist(), 2):
+        for pair in pair_iter:
             buffer.append(pair)
             if len(buffer) >= self.buffer_size:
                 if self.shuffle:
@@ -226,16 +237,7 @@ class PairDatasetWrapper(torch.utils.data.Dataset):
     def __init__(self, dataset: torch.utils.data.Dataset, transform=None):
         self.dataset = dataset
         self.transform = transform
-
-    def __len__(self):
-        # (n choose 2)
-        n = len(self.dataset)
-        return n * (n - 1) // 2
-
-    def __iter__(self):
-        for i, j in itertools.combinations(range(len(self.dataset)), 2):
-            yield self[(i, j)]
-
+        
     def __getitem__(self, idx: tuple[int, int]):
         data = (self.dataset[idx[0]], self.dataset[idx[1]])
         if self.transform:
@@ -289,10 +291,10 @@ def pair_collate(
         "idx": np.asarray(meta["idx"]),
         "fitness": np.asarray(meta["fitness"]),
         "std": np.asarray(meta["std"]),
+        "var": np.asarray(meta["var"]),
     }
 
     return {"data": data_tensors, "meta": meta_arrays}
-
 
 def prob_greater_than_by_delta(
     vals: Float[torch.Tensor, "N 2"],
@@ -312,7 +314,7 @@ def prob_greater_than_by_delta(
 esmc_h5_path = os.path.join(
     DATA_PATH, "processed", "embeddings_srired_chx_cpa_esmc_300m.h5"
 )
-embeddings = H5EmbeddingStore(esmc_h5_path)
+embeddings = H5EmbeddingStore(esmc_h5_path, cache_size=1000)
 data = pd.read_csv(
     os.path.join(
         DATA_PATH, "processed", "srired_chx_cpa_ngs_fitness_merged_v2025-05-28.csv"
@@ -334,6 +336,108 @@ def create_sub_dataset(n: int = 64, random_state: int = 28) -> np.ndarray:
             idxs[i] = v_idx
     return idxs
 
+class AdditiveBaseline(nn.Module):
+    def __init__(self, df: pd.DataFrame):
+        super().__init__()
+        singles = df[df.aa_nham == 1].copy()
+
+        seq_len = singles.aa_seq.apply(len).max()
+
+        # ... add 'pos' column to singles
+        singles['pos'] = singles.aa_variant.str.extract(r"(\d+)").astype(int) - 1
+
+        pos_scores = np.zeros(seq_len)
+        pos_vars = np.full_like(pos_scores, np.nan)
+        for pos, group in singles.groupby("pos"):
+            pos_scores[pos] = group.fitness_combined.mean()
+            pos_vars[pos] = group.std_combined.apply(lambda x: x**2).sum()
+
+        self.pos_scores = pos_scores
+        self.pos_vars = pos_vars
+        self.mut_scores = {}
+        self.mut_vars = {}
+
+        for _, row in singles.iterrows():
+            mut = mutation.Variant.from_str(row.aa_variant).mutations[0]
+            self.mut_scores[mut] = row.fitness_combined
+            self.mut_vars[mut] = row.std_combined**2
+
+        self.singles = singles
+
+    def forward_pair(self, var0, var1) -> float:
+        var0 = mutation.Variant.from_str(var0)
+        var1 = mutation.Variant.from_str(var1)
+    
+        # ... sum up the scores
+        score = 0.0
+        variance = 0.0
+        # ... from seq0 fitness contribution
+        for mut in var0.mutations:
+            if mut in self.mut_scores:
+                score -= self.mut_scores[mut]
+                variance += self.mut_vars[mut]
+            else:
+                score -= self.pos_scores[mut._pos0]
+                variance += self.pos_vars[mut._pos0]
+        # ... to seq1 fitness contribution
+        for mut in var1.mutations:
+            if mut in self.mut_scores:
+                score += self.mut_scores[mut]
+                variance += self.mut_vars[mut]
+            else:
+                score += self.pos_scores[mut._pos0]
+                variance += self.pos_vars[mut._pos0]
+        return score, np.sqrt(variance)
+
+    def forward(self, batch):
+        # ... we measure fitness of seq1 relative to seq0
+        data, meta = batch["data"], batch["meta"]
+        
+        scores = []
+        stds = []
+
+        for vars in meta["var"]:
+            score, std = self.forward_pair(vars[0], vars[1])
+            scores.append(score)
+            stds.append(std)
+
+        # ... return the score
+        return torch.tensor(scores, dtype=torch.float32)
+    
+A = AdditiveBaseline(train)
+A(batch)
+print(A.forward_pair("WT", "S68P,P203Q,T241A,H244Y"))
+loss_initial = nn.MSELoss()(A(batch), batch["data"]["fitness"])
+loss_initial
+
+# ... evaluate validation:
+pred_fitness = []
+pred_std = []
+true_fitness = []
+for idx, row in val.iterrows():
+    var0 = "WT"; var1 = row.aa_variant
+    score, std = A.forward_pair(var0, var1)
+    pred_fitness.append(score)
+    pred_std.append(std)
+    true_fitness.append(row.fitness_combined)
+
+import matplotlib.pyplot as plt
+# Plot true vs predicted fitness, colored by std (color 'nan' std as the highest available color)
+plt.figure(figsize=(10, 6))
+plt.scatter(true_fitness, pred_fitness, c=pred_std, cmap="viridis")
+plt.colorbar(label="Standard Deviation")
+plt.xlabel("True Fitness")
+plt.ylabel("Predicted Fitness")
+plt.title("True vs Predicted Fitness")
+plt.xlim(-3, 3)
+plt.ylim(-3, 3)
+plt.show()
+# Print out the top 10 mutatns, with true, predicted, and std
+top_mutations = np.argsort(pred_fitness)[::-1][:10]
+for idx in top_mutations:
+    mut = val.iloc[idx].aa_variant
+    print(f"{mut}: true={true_fitness[idx]:.2f}, pred={pred_fitness[idx]:.2f}, std={pred_std[idx]:.2f}")
+
 
 # %%
 if debug:
@@ -347,12 +451,12 @@ pair_sampler = PairSampler(idxs, shuffle=True)
 embedder = EmbedderWithCache(model=None, cache=embeddings, device="cpu")
 pair_loader = torch.utils.data.DataLoader(
     train_pairs_dataset,
-    batch_size=32,
+    batch_size=128,
     sampler=pair_sampler,
     num_workers=0 if debug else 6,
     collate_fn=lambda x: pair_collate(x, embedder),
     prefetch_factor=None if debug else 4,
-    persistent_workers=True if not debug else False,
+    persistent_workers=False if debug else True,
 )
 logger.info(f"... loaded {len(idxs)} sequences, {len(pair_sampler)} pairs")
 
@@ -383,26 +487,36 @@ batch = nested_dict.map_values(
 import torch
 from jaxtyping import Float
 
-cfg = SimpleTransformerConfig(
-    d_in=960,
-    d_embed=64,
-    d_ff=256,
-    d_out=1,
-    n_layers=4,
-    n_heads=8,
-    max_seq_len=292,
-    pos_embedding="sinusoidal",
-)
-model = SimpleTransformer(cfg)
+# cfg = SimpleTransformerConfig(
+#     d_in=960,
+#     d_embed=64,
+#     d_ff=256,
+#     d_out=1,
+#     n_layers=4,
+#     n_heads=8,
+#     max_seq_len=292,
+#     pos_embedding="sinusoidal",
+# )
+# model = SimpleTransformer(cfg)
+model = LinearBaseline()
 model.to(device)
 model.summary()
 
 loss_fn = nn.MSELoss()
-initial_loss = loss_fn(model(batch["data"]["embedding"]), batch["data"]["fitness"])
-print(f"Initial loss: {initial_loss.item():.4f}")
+batch = next(iter(pair_loader))
+batch = nested_dict.map_values(
+    batch, lambda x: x.to(device) if isinstance(x, torch.Tensor) else x
+)
+# initial_loss = loss_fn(model(batch["data"]["embedding"]), batch["data"]["fitness"])
+logger.info(f"Initial loss: {initial_loss.item():.4f}")
 
-# %%
-optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4)
+optimizer = configure_optimizers(
+    model,
+    weight_decay=0.1,
+    learning_rate=6e-4,
+    betas=(0.9, 0.999),
+    device=device,
+)
 n_epochs = 1000
 max_grad_norm = 1.0  # For gradient clipping
 timers = Timers()
@@ -419,62 +533,84 @@ def plot_loss(losses):
     plt.figure(figsize=(10, 6))
     plt.plot(losses)
     plt.title("Training Loss Curve")
-    plt.xlabel("Epoch")
+    plt.xlabel("Step")
     plt.ylabel("Loss")
     plt.yscale("log")  # Use log scale for y-axis
     plt.grid(True)
     plt.show()
 
 
+model.train()
+optimizer.zero_grad(set_to_none=True)
 losses = []
 grad_norms = []
 epoch_bar = tqdm(range(n_epochs), desc="Training")
 global_step = 0
+grad_norm = torch.nan
 epoch_loss = initial_loss.item()
 timers("train").start()
 for epoch in epoch_bar:
     timers("epoch").start()
     epoch_start_step = global_step
-    epoch_bar.set_postfix({"loss": f"{epoch_loss:.4f}"})
+    epoch_bar.set_postfix(
+        {"loss": f"{epoch_loss:.4f}", "grad_norm": f"{grad_norm:.4f}"}
+    )
 
     batch_iter = iter(pair_loader)
-    batch_bar = tqdm(range(len(pair_loader)), desc="Step in epoch", leave=False)
-    for batch_idx in batch_bar:
+    # batch_bar = tqdm(range(len(pair_loader)), desc="Step in epoch")
+    # for batch_idx in batch_bar:
+    for batch_idx in range(len(pair_loader)):
         timers("step").start()
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
 
-        timers("loader").start()
+        # timers("loader").start()
         batch = next(batch_iter)
         data = nested_dict.map_values(batch["data"], lambda x: x.to(device))
-        timers("loader").stop()
+        # timers("loader").stop()
 
-        timers("forward").start()
-        output = model(data["embedding"])
-        timers("forward").stop()
+        # timers("forward").start()
+        symmetric, antisymmetric = model(data["embedding"])
+        # timers("forward").stop()
 
-        batch_loss = loss_fn(output, data["fitness"])
+        batch_loss = loss_fn(antisymmetric, data["fitness"])
+        batch_loss += loss_fn(symmetric, torch.zeros_like(data["fitness"]))
 
-        timers("backward").start()
+        # timers("backward").start()
         batch_loss.backward()
-        timers("backward").stop()
+        # timers("backward").stop()
 
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        # ... update parameters
+        #     get learning rate
+        lr = get_lr(
+            global_step,
+            lr_max=1e-2,  # 6e-4,
+            lr_min=1e-2,  # 1e-5,
+            warmup_steps=10,  # 1000,
+            lr_decay_steps=2_000_000,
+        )
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = lr
+
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), max_grad_norm, foreach=None, error_if_nonfinite=True
+        )
         grad_norms.append(grad_norm.item())
 
-        timers("optimizer").start()
+        # timers("optimizer").start()
         optimizer.step()
-        timers("optimizer").stop()
+        # timers("optimizer").stop()
 
         losses.append(batch_loss.item())
-        batch_bar.set_postfix(
-            {"loss": f"{batch_loss.item():.4f}", "grad_norm": f"{grad_norm:.4f}"}
-        )
+        # batch_bar.set_postfix(
+        #     {"loss": f"{batch_loss.item():.4f}", "grad_norm": f"{grad_norm:.4f}"}
+        # )
         global_step += 1
 
         timers("step").stop()
-        timers.log(["step", "loader", "forward", "backward", "optimizer"], reset=True)
-        if (global_step) % 100 == 0:  # Plot every 100 epochs
-            plot_loss(losses)
+        # timers.log(["step"], reset=True)
+        # timers.log(["step", "loader", "forward", "backward", "optimizer"], reset=True)
+        # if (global_step) % 100 == 0:  # Plot every 100 epochs
+        #     plot_loss(losses)
 
     epoch_loss = np.mean(losses[epoch_start_step:global_step])
     timers("epoch").stop()
