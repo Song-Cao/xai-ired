@@ -1,102 +1,78 @@
-import einops
+import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
-from jaxtyping import Float
 
-# from dataclasses import dataclass
-from pydantic.dataclasses import dataclass
-
-from xai.model.modules.embed import IntegerEmbedding
-from xai.model.modules.mixin import SummaryMixin, SymmetricAntisymmetricMixin
-from xai.model.modules.pooling import PoolingStrategy
+from xai.tool import mutation
 
 
-def split_symmetric_antisymmetric(f, x):
-    f_plus = f(x)
-    f_minus = f(-x)
-    symmetric = (f_plus + f_minus) / 2.0
-    antisymmetric = (f_plus - f_minus) / 2.0
-    return symmetric, antisymmetric
-
-
-@dataclass
-class SimpleTransformerConfig:
-    d_in: int
-    d_embed: int
-    d_ff: int
-    d_out: int
-    n_layers: int = 4
-    n_heads: int = 8
-    max_seq_len: int = 1_000
-    dropout: float = 0.1
-    pos_embedding: IntegerEmbedding = IntegerEmbedding.SINUSOIDAL
-    pooling: PoolingStrategy = PoolingStrategy.MEAN
-
-
-class SimpleTransformer(nn.Module, SummaryMixin, SymmetricAntisymmetricMixin):
-    def __init__(
-        self,
-        cfg: SimpleTransformerConfig,
-    ):
+class AdditiveBaseline(nn.Module):
+    def __init__(self, df: pd.DataFrame, new_pos_bias: float = -1.0):
         super().__init__()
 
-        self.in_proj = nn.Linear(cfg.d_in, cfg.d_embed, bias=False)
-        self.pos_embed = cfg.pos_embedding.build(
-            d_embed=cfg.d_embed, max_int=cfg.max_seq_len
-        )
-        self.in_norm = nn.LayerNorm(cfg.d_embed)
+        singles = df[df.aa_nham == 1].copy()
+        # ... add 'pos' column to singles
+        singles["pos"] = singles.aa_variant.str.extract(r"(\d+)").astype(int) - 1
 
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=cfg.d_embed,
-            nhead=cfg.n_heads,
-            dim_feedforward=cfg.d_ff,
-            dropout=cfg.dropout,
-            batch_first=True,
-            norm_first=True,
-            activation="gelu",
-        )
-        self.trunk = nn.TransformerEncoder(encoder_layer, num_layers=cfg.n_layers)
+        seq_len = singles.aa_seq.apply(len).max()
+        pos_scores = np.full(seq_len, new_pos_bias)
+        pos_vars = np.full_like(pos_scores, np.nan)
+        for pos, group in singles.groupby("pos"):
+            pos_bias = new_pos_bias * ((20.0 - len(group)) / 20.0)
+            pos_scores[pos] = (group.fitness_combined.sum() + pos_bias) / len(group)
+            # pos_vars[pos] = group.std_combined.apply(lambda x: x**2).sum()
+            pos_vars[pos] = group.fitness_combined.var() if len(group) > 1 else np.nan
 
-        self.pooling = cfg.pooling.build(seq_dim=1)
-        self.out_proj = nn.Linear(cfg.d_embed, cfg.d_out, bias=False)
-        # self.out_proj = nn.Sequential(
-        #     nn.LayerNorm(cfg.d_embed),
-        #     nn.Dropout(cfg.dropout),
-        #     nn.Linear(cfg.d_embed, cfg.d_embed // 2, bias=False),
-        #     nn.GELU(),
-        #     nn.Dropout(cfg.dropout / 2),
-        #     nn.Linear(cfg.d_embed // 2, cfg.d_out, bias=False),
-        # )
+        mut_scores, mut_vars = {}, {}
+        for _, row in singles.iterrows():
+            mut = mutation.Variant.from_str(row.aa_variant).mutations[0]
+            mut_scores[mut] = row.fitness_combined
+            mut_vars[mut] = row.std_combined**2
 
-    def forward(
-        self, x: Float[torch.Tensor, "B L C"]
-    ) -> Float[torch.Tensor, "B D_OUT"]:
-        B, L, C = x.shape
-        x = self.in_proj(x)
-        x = self.in_norm(x)
-        x = x + self.pos_embed(torch.arange(L, device=x.device))
-        x = self.trunk(x)
-        x = self.pooling(x)
-        x = self.out_proj(x)
-        return x
+        self.singles = singles
+        self.new_pos_bias = new_pos_bias
+        self.pos_scores = pos_scores
+        self.pos_vars = pos_vars
+        self.mut_scores = mut_scores
+        self.mut_vars = mut_vars
 
+    def forward_pair(self, var0, var1) -> float:
+        var0 = mutation.Variant.from_str(var0)
+        var1 = mutation.Variant.from_str(var1)
 
-class LinearBaseline(nn.Module, SummaryMixin, SymmetricAntisymmetricMixin):
-    def __init__(
-        self, d_in: int = 960, d_out: int = 1, d_embed: int = 64, max_seq_len: int = 292
-    ):
-        super().__init__()
-        self.channel_proj = nn.Linear(d_in, d_embed, bias=False)
-        self.pos_proj = nn.Linear(max_seq_len, 1, bias=False)
-        self.out_proj = nn.Linear(d_embed, d_out, bias=False)
+        # ... sum up the scores
+        score = 0.0
+        variance = 0.0
+        # ... from seq0 fitness contribution
+        for mut in var0.mutations:
+            if mut in self.mut_scores:
+                score -= self.mut_scores[mut]
+                variance += self.mut_vars[mut]
+            else:
+                score -= self.pos_scores[mut._pos0]
+                variance += self.pos_vars[mut._pos0]
+        # ... to seq1 fitness contribution
+        for mut in var1.mutations:
+            if mut in self.mut_scores:
+                score += self.mut_scores[mut]
+                variance += self.mut_vars[mut]
+            else:
+                score += self.pos_scores[mut._pos0]
+                variance += self.pos_vars[mut._pos0]
+        return score, np.sqrt(variance)
 
-    def forward(
-        self, x: Float[torch.Tensor, "B L C"]
-    ) -> Float[torch.Tensor, "B D_OUT"]:
-        B, L, C = x.shape
-        x = self.channel_proj(x)
-        x = einops.rearrange(x, "B L C -> B C L")
-        x = self.pos_proj(x)
-        x = x.squeeze(-1)
-        x = self.out_proj(x)
-        return x
+    def forward(self, batch: dict):
+        # ... we measure fitness of seq1 relative to seq0
+        _, meta = batch["data"], batch["meta"]
+        device = next(iter(batch["data"].values())).device
+
+        scores = []
+        stds = []
+
+        for vars in meta["var"]:
+            score, std = self.forward_pair(vars[0], vars[1])
+            scores.append(score)
+            stds.append(std)
+
+        # ... return the score
+        return torch.tensor(scores, dtype=torch.float32, device=device)

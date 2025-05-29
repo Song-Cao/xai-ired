@@ -1,0 +1,11 @@
+# @package _global_
+
+defaults:
+  - /embedder/esmc_300m@embedder
+
+name: transformer
+tags:
+ - "debugging"
+ - "transformer"
+ - "parametric"
+seed: 1

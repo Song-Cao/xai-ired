@@ -46,3 +46,7 @@ dependencies:
     - logomaker
     - matplotlib-venn
     - pyarrow
+    - lightning
+    - hydra-core
+    - lovely-tensors
+    - jaxtyping

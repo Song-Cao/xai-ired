@@ -1,0 +1,12 @@
+name: extrapolate_from_doubles
+
+paths:
+  data: processed/srired_chx_cpa_ngs_fitness_merged_v2025-05-28.csv
+
+split:
+  train:
+  # used to construct a query with ' & ' between each element
+    - "aa_nham <= 2"
+
+  val:
+    - "aa_nham > 2"

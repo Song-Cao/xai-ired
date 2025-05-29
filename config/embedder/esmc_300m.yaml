@@ -1,0 +1,9 @@
+name: esmc_300m
+device: cpu
+
+cache:
+  path: processed/embeddings_srired_chx_cpa_esmc_300m.h5
+  cache_size: 1000
+
+model: 
+

@@ -1,0 +1,7 @@
+train:
+  batch_size: 128
+  num_workers: 6
+  prefetch_factor: 4
+  persistent_workers: True
+
+val:

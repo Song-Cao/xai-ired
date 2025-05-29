@@ -1,0 +1,11 @@
+# @package _global_
+
+name: additive_baseline
+tags: 
+  - baseline
+  - non-parametric
+  - additive
+seed: 1
+
+
+

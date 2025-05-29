@@ -1,6 +1,5 @@
 # %% Imports
 import inspect
-import itertools
 import math
 import os
 from collections import defaultdict
@@ -10,23 +9,38 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from jaxtyping import Float
 from loguru import logger
+from omegaconf import open_dict
 from tqdm.auto import tqdm
 
 from xai.constants import DATA_PATH, SRIRED_WT_SEQ
-from xai.model.baseline import (
-    LinearBaseline,
-)
+from xai.dataloading.base import PairDatasetWrapper, PairSampler, PandasDataset
+from xai.model.explore import LinearBaseline
 from xai.tool import clean, mutation
 from xai.tool import nested_dict as nd
 from xai.tool.h5 import H5EmbeddingStore
+from xai.tool.hydra_utils import build_hydra_config
 from xai.tool.torch_utils import Timers, get_device
 
 lt.monkey_patch()
 
+# %% Settings
 compile = False
 debug = True
+cfg = build_hydra_config(
+    overrides=[
+        "experiment=02_transformer",
+        f"+debug={debug}",
+        f"+compile={compile}",
+    ]
+)
+# ... to edit the config
+with open_dict(cfg):
+    if debug:
+        cfg.loader.train.num_workers = 0
+        cfg.loader.train.prefetch_factor = None
+        cfg.loader.train.persistent_workers = False
+
 if debug:
     logger.warning("Running in debug mode.")
 
@@ -34,18 +48,20 @@ device = get_device()
 logger.info(f"... using device: {device}")
 
 if device.type == "cuda":
-    print("... applying CUDA settings ")
+    logger.info("... applying CUDA settings ")
     torch.set_float32_matmul_precision("high")
-    compile = True
+    with open_dict(cfg):
+        cfg.compile = True
+
 
 # %% Jupyter setup
-# %load_ext autoreload
-# %autoreload 2
+%load_ext autoreload
+%autoreload 2
 
 clean.clean()
 
 
-# %%
+# %% Bespoke functions
 def configure_optimizers(
     model: nn.Module,
     weight_decay: float,
@@ -162,90 +178,6 @@ class EmbedderWithCache(nn.Module):
         return embeddings
 
 
-class PairSampler:
-    def __init__(
-        self,
-        idxs: np.ndarray,
-        random_state: int | None = None,
-        buffer_size: int = 1_000_000,
-        shuffle: bool = True,
-        symmetric: bool = False,
-    ):
-        self.idxs = idxs
-        self.buffer_size = buffer_size
-        self.rng = np.random.default_rng(random_state)
-        self.shuffle = shuffle
-        self.symmetric = symmetric
-
-        # If buffer size is smaller than 10% of the number of pairs, warn
-        if self.buffer_size < 0.1 * len(self):
-            logger.warning(
-                "Buffer size is less than 10% of the number of pairs. This will restrict randomness."
-            )
-
-    def __len__(self):
-        n = len(self.idxs)
-        n_choose_2 = n * (n - 1) // 2
-        return 2 * n_choose_2 if self.symmetric else n_choose_2
-
-    def __iter__(self):
-        if self.shuffle:
-            idxs = self.idxs[self.rng.permutation(len(self.idxs))]
-        else:
-            idxs = self.idxs
-
-        pair_iter = itertools.combinations(idxs.tolist(), 2)
-        if self.symmetric:
-            swapped_iterator = itertools.combinations(idxs[::-1].tolist(), 2)
-            pair_iter = itertools.chain(pair_iter, swapped_iterator)
-
-        buffer = []
-        for pair in pair_iter:
-            buffer.append(pair)
-            if len(buffer) >= self.buffer_size:
-                if self.shuffle:
-                    self.rng.shuffle(buffer)
-                for p in buffer:
-                    yield p
-                buffer = []
-
-        # Handle remaining pairs in buffer
-        if buffer:
-            if self.shuffle:
-                self.rng.shuffle(buffer)
-            for p in buffer:
-                yield p
-
-
-class PandasDataset(torch.utils.data.Dataset):
-    def __init__(self, df: pd.DataFrame, transform=None):
-        self.df = df
-        self.transform = transform
-
-    def __len__(self):
-        return len(self.df)
-
-    def __getitem__(self, idx):
-        row = self.df.iloc[idx]
-
-        if self.transform:
-            row = self.transform(row)
-
-        return row
-
-
-class PairDatasetWrapper(torch.utils.data.Dataset):
-    def __init__(self, dataset: torch.utils.data.Dataset, transform=None):
-        self.dataset = dataset
-        self.transform = transform
-
-    def __getitem__(self, idx: tuple[int, int]):
-        data = (self.dataset[idx[0]], self.dataset[idx[1]])
-        if self.transform:
-            data = self.transform(data)
-        return data
-
-
 def pair_collate(
     batch: list[tuple[pd.Series, pd.Series]],
     embedder: EmbedderWithCache,
@@ -298,35 +230,32 @@ def pair_collate(
     return {"data": data_tensors, "meta": meta_arrays}
 
 
-def prob_greater_than_by_delta(
-    vals: Float[torch.Tensor, "N 2"],
-    stds: Float[torch.Tensor, "N 2"],
-    delta: float = 0.0,
-) -> Float[torch.Tensor, "N"]:
-    val_diff = vals.diff(dim=1).squeeze(1)  # fitness_1 - fitness_0
-    std_combined = torch.sqrt(stds[:, 0] ** 2 + stds[:, 1] ** 2)  # SE of difference
-    delta = torch.atleast_1d(torch.as_tensor(delta))
-    z_scores = (val_diff - delta.unsqueeze(-1)) / (
-        std_combined + 1e-8
-    )  # small epsilon to avoid division by zero
-    return 0.5 * (1 + torch.erf(z_scores))
+# %% Load data for training and eval (TODO: Wrap into a 'load_problem' function)
+if cfg.get("embedder"):
+    if cfg.embedder.get("cache"):
+        embeddings_cache = H5EmbeddingStore(
+            os.path.join(DATA_PATH, cfg.embedder.cache.path),
+            cache_size=cfg.embedder.cache.cache_size,
+        )
+    else:
+        embeddings_cache = None
 
+    if cfg.get("model"):
+        model = cfg.embedder.model
+    else:
+        model = None
 
-# %%  Load all data related stuff
-esmc_h5_path = os.path.join(
-    DATA_PATH, "processed", "embeddings_srired_chx_cpa_esmc_300m.h5"
-)
-embeddings = H5EmbeddingStore(esmc_h5_path, cache_size=1000)
-data = pd.read_csv(
-    os.path.join(
-        DATA_PATH, "processed", "srired_chx_cpa_ngs_fitness_merged_v2025-05-28.csv"
+    embedder = EmbedderWithCache(
+        model=model, cache=embeddings_cache, device=cfg.embedder.device
     )
-)
+
+
+data = pd.read_csv(os.path.join(DATA_PATH, cfg.task.paths.data))
 data["aa_seq"] = data["aa_variant"].apply(
     lambda x: mutation.Variant.from_str(x).get_sequence(wildtype=SRIRED_WT_SEQ)
 )
-train = data[data.aa_nham <= 2]
-val = data[data.aa_nham > 2]
+train = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.train))).copy()
+val = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.val))).copy()
 
 
 # ... create a sub-dataset for testing
@@ -339,114 +268,6 @@ def create_sub_dataset(n: int = 64, random_state: int = 28) -> np.ndarray:
     return idxs
 
 
-class AdditiveBaseline(nn.Module):
-    def __init__(self, df: pd.DataFrame):
-        super().__init__()
-        singles = df[df.aa_nham == 1].copy()
-
-        seq_len = singles.aa_seq.apply(len).max()
-
-        # ... add 'pos' column to singles
-        singles["pos"] = singles.aa_variant.str.extract(r"(\d+)").astype(int) - 1
-
-        pos_scores = np.zeros(seq_len)
-        pos_vars = np.full_like(pos_scores, np.nan)
-        for pos, group in singles.groupby("pos"):
-            pos_scores[pos] = group.fitness_combined.mean()
-            pos_vars[pos] = group.std_combined.apply(lambda x: x**2).sum()
-
-        self.pos_scores = pos_scores
-        self.pos_vars = pos_vars
-        self.mut_scores = {}
-        self.mut_vars = {}
-
-        for _, row in singles.iterrows():
-            mut = mutation.Variant.from_str(row.aa_variant).mutations[0]
-            self.mut_scores[mut] = row.fitness_combined
-            self.mut_vars[mut] = row.std_combined**2
-
-        self.singles = singles
-
-    def forward_pair(self, var0, var1) -> float:
-        var0 = mutation.Variant.from_str(var0)
-        var1 = mutation.Variant.from_str(var1)
-
-        # ... sum up the scores
-        score = 0.0
-        variance = 0.0
-        # ... from seq0 fitness contribution
-        for mut in var0.mutations:
-            if mut in self.mut_scores:
-                score -= self.mut_scores[mut]
-                variance += self.mut_vars[mut]
-            else:
-                score -= self.pos_scores[mut._pos0]
-                variance += self.pos_vars[mut._pos0]
-        # ... to seq1 fitness contribution
-        for mut in var1.mutations:
-            if mut in self.mut_scores:
-                score += self.mut_scores[mut]
-                variance += self.mut_vars[mut]
-            else:
-                score += self.pos_scores[mut._pos0]
-                variance += self.pos_vars[mut._pos0]
-        return score, np.sqrt(variance)
-
-    def forward(self, batch: dict):
-        # ... we measure fitness of seq1 relative to seq0
-        data, meta = batch["data"], batch["meta"]
-
-        scores = []
-        stds = []
-
-        for vars in meta["var"]:
-            score, std = self.forward_pair(vars[0], vars[1])
-            scores.append(score)
-            stds.append(std)
-
-        # ... return the score
-        return torch.tensor(scores, dtype=torch.float32)
-
-
-A = AdditiveBaseline(train)
-A(batch)
-print(A.forward_pair("WT", "S68P,P203Q,T241A,H244Y"))
-loss_initial = nn.MSELoss()(A(batch), batch["data"]["fitness"])
-loss_initial
-
-# ... evaluate validation:
-pred_fitness = []
-pred_std = []
-true_fitness = []
-for idx, row in val.iterrows():
-    var0 = "WT"
-    var1 = row.aa_variant
-    score, std = A.forward_pair(var0, var1)
-    pred_fitness.append(score)
-    pred_std.append(std)
-    true_fitness.append(row.fitness_combined)
-
-import matplotlib.pyplot as plt
-
-# Plot true vs predicted fitness, colored by std (color 'nan' std as the highest available color)
-plt.figure(figsize=(10, 6))
-plt.scatter(true_fitness, pred_fitness, c=pred_std, cmap="viridis")
-plt.colorbar(label="Standard Deviation")
-plt.xlabel("True Fitness")
-plt.ylabel("Predicted Fitness")
-plt.title("True vs Predicted Fitness")
-plt.xlim(-3, 3)
-plt.ylim(-3, 3)
-plt.show()
-# Print out the top 10 mutatns, with true, predicted, and std
-top_mutations = np.argsort(pred_fitness)[::-1][:10]
-for idx in top_mutations:
-    mut = val.iloc[idx].aa_variant
-    print(
-        f"{mut}: true={true_fitness[idx]:.2f}, pred={pred_fitness[idx]:.2f}, std={pred_std[idx]:.2f}"
-    )
-
-
 # %%
 if debug:
     logger.info("... creating sub-dataset for debugging")
@@ -456,15 +277,14 @@ else:
 train_dataset = PandasDataset(train)
 train_pairs_dataset = PairDatasetWrapper(train_dataset)
 pair_sampler = PairSampler(idxs, shuffle=True)
-embedder = EmbedderWithCache(model=None, cache=embeddings, device="cpu")
 pair_loader = torch.utils.data.DataLoader(
     train_pairs_dataset,
-    batch_size=128,
+    batch_size=cfg.loader.train.batch_size,
     sampler=pair_sampler,
-    num_workers=0 if debug else 6,
+    num_workers=cfg.loader.train.num_workers,
     collate_fn=lambda x: pair_collate(x, embedder),
-    prefetch_factor=None if debug else 4,
-    persistent_workers=False if debug else True,
+    prefetch_factor=cfg.loader.train.prefetch_factor,
+    persistent_workers=cfg.loader.train.persistent_workers,
 )
 logger.info(f"... loaded {len(idxs)} sequences, {len(pair_sampler)} pairs")
 
@@ -493,7 +313,6 @@ batch = nd.map_values(
 
 # ... use a simple BottleNeckTransformer to predict the target
 import torch
-from jaxtyping import Float
 
 # cfg = SimpleTransformerConfig(
 #     d_in=960,
@@ -580,8 +399,13 @@ for epoch in epoch_bar:
         symmetric, antisymmetric = model(data["embedding"])
         # timers("forward").stop()
 
-        batch_loss = loss_fn(antisymmetric, data["fitness"])
-        batch_loss += loss_fn(symmetric, torch.zeros_like(data["fitness"]))
+        if symmetrize:
+            symmetric, antisymmetric = model.forward_symm_antisymm(data["embedding"])
+            batch_loss = loss_fn(antisymmetric, data["fitness"])
+            batch_loss += loss_fn(symmetric, torch.zeros_like(data["fitness"]))
+        else:
+            output = model(data["embedding"])
+            batch_loss = loss_fn(output, data["fitness"])
 
         # timers("backward").start()
         batch_loss.backward()
