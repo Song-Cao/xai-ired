@@ -28,6 +28,7 @@ cfg = build_hydra_config(
 )
 logger.info(f"... using config: \n{'-' * 60}\n{OmegaConf.to_yaml(cfg)}\n{'-' * 60}")
 
+
 def pair_collate(
     batch: list[tuple[pd.Series, pd.Series]],
     embedder: "EmbedderWithCache",

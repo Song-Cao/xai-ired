@@ -5,6 +5,8 @@ tags:
   - baseline
   - non-parametric
   - additive
+ - ${now:%Y-%m-%d}
+ - ${git_commit:}
 seed: 1
 
 

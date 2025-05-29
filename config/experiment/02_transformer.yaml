@@ -8,4 +8,6 @@ tags:
  - "debugging"
  - "transformer"
  - "parametric"
+ - ${now:%Y-%m-%d}
+ - ${git_commit:}
 seed: 1

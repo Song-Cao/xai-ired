@@ -7,8 +7,9 @@ defaults:
   - task: extrapolate_from_doubles
   - loader: default
   - logger: wandb
+  - model: none
+  - trainer: default
   # - callbacks: default
-  # - trainer: ???
   # - paths: default
   # - datasets: ???
   # - hydra: default

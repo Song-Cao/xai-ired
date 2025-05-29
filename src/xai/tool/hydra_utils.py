@@ -1,7 +1,9 @@
 import os
+import subprocess
 from collections.abc import Sequence
 
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 
 from xai.constants import PROJECT_PATH
 
@@ -36,3 +38,17 @@ def build_hydra_config(
     with initialize_config_dir(version_base="1.3", config_dir=config_dir):
         cfg = compose(config_name=config_name, overrides=overrides)
         return cfg
+
+
+def git_commit_resolver():
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip()
+    except subprocess.CalledProcessError:
+        return "unknown"
+
+
+# Register the resolvers
+OmegaConf.register_new_resolver("git_commit", git_commit_resolver)

@@ -1,0 +1,13 @@
+
+_target_: xai.model.explore.SimpleTransformer
+cfg:
+  _target_: xai.model.explore.SimpleTransformerConfig
+  d_in: 960
+  d_embed: 64
+  d_ff: 256
+  d_out: 1
+  n_layers: 4
+  n_heads: 8
+  max_seq_len: 292
+  pos_embedding: "sinusoidal"
+

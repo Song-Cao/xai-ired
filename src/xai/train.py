@@ -4,18 +4,18 @@ import math
 import os
 from collections import defaultdict
 
+import hydra
 import lovely_tensors as lt
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 from loguru import logger
-from omegaconf import open_dict
+from omegaconf import OmegaConf, open_dict
 from tqdm.auto import tqdm
 
 from xai.constants import DATA_PATH, SRIRED_WT_SEQ
 from xai.dataloading.base import PairDatasetWrapper, PairSampler, PandasDataset
-from xai.model.explore import LinearBaseline
 from xai.tool import clean, mutation
 from xai.tool import nested_dict as nd
 from xai.tool.h5 import H5EmbeddingStore
@@ -23,6 +23,11 @@ from xai.tool.hydra_utils import build_hydra_config
 from xai.tool.torch_utils import Timers, get_device
 
 lt.monkey_patch()
+clean.clean()
+
+# %% Jupyter setup
+# %load_ext autoreload
+# %autoreload 2
 
 # %% Settings
 compile = False
@@ -30,6 +35,8 @@ debug = True
 cfg = build_hydra_config(
     overrides=[
         "experiment=02_transformer",
+        "task=extrapolate_from_doubles",
+        "model=transformer",
         f"+debug={debug}",
         f"+compile={compile}",
     ]
@@ -40,6 +47,10 @@ with open_dict(cfg):
         cfg.loader.train.num_workers = 0
         cfg.loader.train.prefetch_factor = None
         cfg.loader.train.persistent_workers = False
+
+logger.info(
+    f"... using config: \n{'-' * 60}\n{OmegaConf.to_yaml(cfg, resolve=True, sort_keys=True)}\n{'-' * 60}"
+)
 
 if debug:
     logger.warning("Running in debug mode.")
@@ -52,13 +63,6 @@ if device.type == "cuda":
     torch.set_float32_matmul_precision("high")
     with open_dict(cfg):
         cfg.compile = True
-
-
-# %% Jupyter setup
-%load_ext autoreload
-%autoreload 2
-
-clean.clean()
 
 
 # %% Bespoke functions
@@ -312,20 +316,8 @@ batch = nd.map_values(
 
 
 # ... use a simple BottleNeckTransformer to predict the target
-import torch
 
-# cfg = SimpleTransformerConfig(
-#     d_in=960,
-#     d_embed=64,
-#     d_ff=256,
-#     d_out=1,
-#     n_layers=4,
-#     n_heads=8,
-#     max_seq_len=292,
-#     pos_embedding="sinusoidal",
-# )
-# model = SimpleTransformer(cfg)
-model = LinearBaseline()
+model = hydra.utils.instantiate(cfg.model)
 model.to(device)
 model.summary()
 
@@ -334,7 +326,7 @@ batch = next(iter(pair_loader))
 batch = nd.map_values(
     batch, lambda x: x.to(device) if isinstance(x, torch.Tensor) else x
 )
-# initial_loss = loss_fn(model(batch["data"]["embedding"]), batch["data"]["fitness"])
+initial_loss = loss_fn(model(batch["data"]["embedding"]), batch["data"]["fitness"])
 logger.info(f"Initial loss: {initial_loss.item():.4f}")
 
 optimizer = configure_optimizers(
@@ -395,17 +387,15 @@ for epoch in epoch_bar:
         data = nd.map_values(batch["data"], lambda x: x.to(device))
         # timers("loader").stop()
 
-        # timers("forward").start()
-        symmetric, antisymmetric = model(data["embedding"])
-        # timers("forward").stop()
-
-        if symmetrize:
+        timers("forward").start()
+        if cfg.trainer.get("symmetrize"):
             symmetric, antisymmetric = model.forward_symm_antisymm(data["embedding"])
             batch_loss = loss_fn(antisymmetric, data["fitness"])
             batch_loss += loss_fn(symmetric, torch.zeros_like(data["fitness"]))
         else:
             output = model(data["embedding"])
             batch_loss = loss_fn(output, data["fitness"])
+        timers("forward").stop()
 
         # timers("backward").start()
         batch_loss.backward()
@@ -571,14 +561,3 @@ for i in range(N_PAIRS):
         f"Embedding diff - pair: {train.aa_variant.iloc[idxs[i * 2]]} vs {train.aa_variant.iloc[idxs[i * 2 + 1]]}"
     )
     # plt.show()
-
-# --> What do I learn from this for my embeddings?
-#  I originally thought that min-max normalizing of the embeddings might not be a good idea because of
-emb
-
-# ... reshape to comparing
-# %%
-
-
-nn.BatchNorm2d()
-# %%
