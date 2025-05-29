@@ -95,7 +95,10 @@ def unflatten(
 
 
 def get(
-    d: dict[tuple[str, ...], Any], key: tuple[str, ...], default: Any = None
+    d: dict[tuple[str, ...], Any],
+    key: tuple[str, ...] | str,
+    default: Any = None,
+    sep: str = ".",
 ) -> Any:
     """Get a value from a nested dictionary using a tuple key.
 
@@ -105,12 +108,14 @@ def get(
         - d (dict): A nested dictionary.
         - key (tuple): A tuple of keys to navigate through the dictionary.
         - default (Any): The value to return if the key is not found.
+        - sep (str): The separator to use to split the key if it is a string.
 
     Returns:
         - Any: The value at the specified key. If the key is not found, the default value is returned.
     """
     _assert_dict_like(d)
-    key = (key,) if isinstance(key, str) else key
+    if isinstance(key, str):
+        key = key.split(sep)
     if len(key) == 0:
         raise KeyError("Empty key")
 
@@ -121,7 +126,7 @@ def get(
     return d
 
 
-def getitem(d: dict[tuple[str, ...], Any], key: tuple[str, ...]) -> Any:
+def getitem(d: dict[tuple[str, ...], Any], key: tuple[str, ...], sep: str = ".") -> Any:
     """Get a value from a nested dictionary using a tuple key.
 
     Equivalent behavior to __getitem__ for nested dictionaries.
@@ -129,12 +134,14 @@ def getitem(d: dict[tuple[str, ...], Any], key: tuple[str, ...]) -> Any:
     Args:
         - d (dict): A nested dictionary.
         - key (tuple): A tuple of keys to navigate through the dictionary.
+        - sep (str): The separator to use to split the key if it is a string.
 
     Returns:
         - Any: The value at the specified key.
     """
     _assert_dict_like(d)
-    key = (key,) if isinstance(key, str) else key
+    if isinstance(key, str):
+        key = key.split(sep)
     if len(key) == 0:
         raise KeyError("Empty key")
 

@@ -18,7 +18,8 @@ from xai.constants import DATA_PATH, SRIRED_WT_SEQ
 from xai.model.baseline import (
     LinearBaseline,
 )
-from xai.tool import clean, mutation, nested_dict
+from xai.tool import clean, mutation
+from xai.tool import nested_dict as nd
 from xai.tool.h5 import H5EmbeddingStore
 from xai.tool.torch_utils import Timers, get_device
 
@@ -237,7 +238,7 @@ class PairDatasetWrapper(torch.utils.data.Dataset):
     def __init__(self, dataset: torch.utils.data.Dataset, transform=None):
         self.dataset = dataset
         self.transform = transform
-        
+
     def __getitem__(self, idx: tuple[int, int]):
         data = (self.dataset[idx[0]], self.dataset[idx[1]])
         if self.transform:
@@ -296,6 +297,7 @@ def pair_collate(
 
     return {"data": data_tensors, "meta": meta_arrays}
 
+
 def prob_greater_than_by_delta(
     vals: Float[torch.Tensor, "N 2"],
     stds: Float[torch.Tensor, "N 2"],
@@ -336,6 +338,7 @@ def create_sub_dataset(n: int = 64, random_state: int = 28) -> np.ndarray:
             idxs[i] = v_idx
     return idxs
 
+
 class AdditiveBaseline(nn.Module):
     def __init__(self, df: pd.DataFrame):
         super().__init__()
@@ -344,7 +347,7 @@ class AdditiveBaseline(nn.Module):
         seq_len = singles.aa_seq.apply(len).max()
 
         # ... add 'pos' column to singles
-        singles['pos'] = singles.aa_variant.str.extract(r"(\d+)").astype(int) - 1
+        singles["pos"] = singles.aa_variant.str.extract(r"(\d+)").astype(int) - 1
 
         pos_scores = np.zeros(seq_len)
         pos_vars = np.full_like(pos_scores, np.nan)
@@ -367,7 +370,7 @@ class AdditiveBaseline(nn.Module):
     def forward_pair(self, var0, var1) -> float:
         var0 = mutation.Variant.from_str(var0)
         var1 = mutation.Variant.from_str(var1)
-    
+
         # ... sum up the scores
         score = 0.0
         variance = 0.0
@@ -389,10 +392,10 @@ class AdditiveBaseline(nn.Module):
                 variance += self.pos_vars[mut._pos0]
         return score, np.sqrt(variance)
 
-    def forward(self, batch):
+    def forward(self, batch: dict):
         # ... we measure fitness of seq1 relative to seq0
         data, meta = batch["data"], batch["meta"]
-        
+
         scores = []
         stds = []
 
@@ -403,7 +406,8 @@ class AdditiveBaseline(nn.Module):
 
         # ... return the score
         return torch.tensor(scores, dtype=torch.float32)
-    
+
+
 A = AdditiveBaseline(train)
 A(batch)
 print(A.forward_pair("WT", "S68P,P203Q,T241A,H244Y"))
@@ -415,13 +419,15 @@ pred_fitness = []
 pred_std = []
 true_fitness = []
 for idx, row in val.iterrows():
-    var0 = "WT"; var1 = row.aa_variant
+    var0 = "WT"
+    var1 = row.aa_variant
     score, std = A.forward_pair(var0, var1)
     pred_fitness.append(score)
     pred_std.append(std)
     true_fitness.append(row.fitness_combined)
 
 import matplotlib.pyplot as plt
+
 # Plot true vs predicted fitness, colored by std (color 'nan' std as the highest available color)
 plt.figure(figsize=(10, 6))
 plt.scatter(true_fitness, pred_fitness, c=pred_std, cmap="viridis")
@@ -436,7 +442,9 @@ plt.show()
 top_mutations = np.argsort(pred_fitness)[::-1][:10]
 for idx in top_mutations:
     mut = val.iloc[idx].aa_variant
-    print(f"{mut}: true={true_fitness[idx]:.2f}, pred={pred_fitness[idx]:.2f}, std={pred_std[idx]:.2f}")
+    print(
+        f"{mut}: true={true_fitness[idx]:.2f}, pred={pred_fitness[idx]:.2f}, std={pred_std[idx]:.2f}"
+    )
 
 
 # %%
@@ -467,7 +475,7 @@ logger.info(f"... loaded {len(idxs)} sequences, {len(pair_sampler)} pairs")
 # t241a_embedding = embedder.embed([mutation.Variant.from_str("T241A").get_sequence(wildtype=SRIRED_WT_SEQ)])
 # (t241a_embedding - wt_embedding).plt
 batch = next(iter(pair_loader))
-batch = nested_dict.map_values(
+batch = nd.map_values(
     batch, lambda x: x.to(device) if isinstance(x, torch.Tensor) else x
 )
 
@@ -504,7 +512,7 @@ model.summary()
 
 loss_fn = nn.MSELoss()
 batch = next(iter(pair_loader))
-batch = nested_dict.map_values(
+batch = nd.map_values(
     batch, lambda x: x.to(device) if isinstance(x, torch.Tensor) else x
 )
 # initial_loss = loss_fn(model(batch["data"]["embedding"]), batch["data"]["fitness"])
@@ -565,7 +573,7 @@ for epoch in epoch_bar:
 
         # timers("loader").start()
         batch = next(batch_iter)
-        data = nested_dict.map_values(batch["data"], lambda x: x.to(device))
+        data = nd.map_values(batch["data"], lambda x: x.to(device))
         # timers("loader").stop()
 
         # timers("forward").start()
