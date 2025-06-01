@@ -17,7 +17,7 @@ from xai.tool.torch_utils import get_device
 def load_model(device: torch.device | None = None) -> ESMC:
     """Load ESM model to specified device"""
     if device is None:
-        device = get_device(allowed_accelerators={"cuda"})
+        device = get_device()
     return ESMC.from_pretrained("esmc_300m").to(device)
 
 
