@@ -1,2 +1,14 @@
-
 symmetrize: true
+
+optimizer:
+  _target_: xai.fabric.configure_optimizer
+  weight_decay: 1e-2
+  learning_rate: 1e-4
+  betas: [0.9, 0.999]
+
+scheduler:
+  _target_: xai.fabric.LinearWarmupCosineDecayLRScheduler
+  warmup_steps: 1000
+  lr_decay_steps: 10000
+  lr_min: 1e-6
+  lr_max: 1e-3

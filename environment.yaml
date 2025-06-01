@@ -6,8 +6,7 @@ channels:
   - nodefaults
   
 dependencies:
-  - python=3.11
-
+  - python=3.12
   # General
   - cytoolz
   - loguru
@@ -33,6 +32,7 @@ dependencies:
   - shap
   - xgboost
   - pytorch
+  - lightning
 
   # Other
   - pip
@@ -46,7 +46,10 @@ dependencies:
     - logomaker
     - matplotlib-venn
     - pyarrow
-    - lightning
     - hydra-core
     - lovely-tensors
     - jaxtyping
+    - h5py
+    - torchinfo
+    - wandb
+    - einops

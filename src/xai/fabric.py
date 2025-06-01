@@ -1,0 +1,750 @@
+"""Generic training harness built atop PyTorch Lightning Fabric.
+
+In addition to standard harness features (gradient accumulation, mixed precision, etc.), includes native support for EMA.
+
+References:
+    - Pytorch Lightning Trainer Example (https://github.com/Lightning-AI/pytorch-lightning/blob/master/examples/fabric/build_your_own_trainer/trainer.py)
+    - Lightning Hydra Template (https://github.com/ashleve/lightning-hydra-template)
+"""
+
+import inspect
+import logging
+import math
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import lightning as L
+import torch
+import tqdm
+from lightning.fabric.accelerators import Accelerator
+from lightning.fabric.loggers import Logger
+from lightning.fabric.strategies import DDPStrategy, Strategy
+from lightning.fabric.wrappers import (
+    _FabricDataLoader,
+)
+from lightning_fabric.utilities import rank_zero_only
+from lightning_utilities.core.rank_zero import rank_prefixed_message
+from torch import nn
+from torch.optim.lr_scheduler import LRScheduler
+
+from xai.callbacks import BaseCallback
+
+
+class RankedLogger(logging.LoggerAdapter):
+    """A multi-GPU-friendly python command line logger.
+
+    Modified from https://github.com/ashleve/lightning-hydra-template/blob/main/src/utils/pylogger.py
+    """
+
+    def __init__(
+        self,
+        name: str = __name__,
+        rank_zero_only: bool = False,
+        extra: Any | None = None,
+    ) -> None:
+        """Initializes a multi-GPU-friendly python command line logger that logs on all processes
+        with their rank prefixed in the log message.
+
+        :param name: The name of the logger. Default is ``__name__``.
+        :param rank_zero_only: Whether to force all logs to only occur on the rank zero process. Default is `False`.
+        :param extra: (Optional) A dict-like object which provides contextual information. See `logging.LoggerAdapter`.
+        """
+        logger = logging.getLogger(name)
+        super().__init__(logger=logger, extra=extra)
+        self.rank_zero_only = rank_zero_only
+
+    def log(
+        self, level: int, msg: str, rank: int | None = None, *args, **kwargs
+    ) -> None:
+        """
+        Delegate a log call to the underlying logger, after prefixing its message with the rank
+        of the process it's being logged from. If `'rank'` is provided, then the log will only
+        occur on that rank/process.
+
+        Args:
+            level (int): The level to log at. Look at `logging.__init__.py` for more information.
+            msg (str): The message to log.
+            rank (Optional[int]): The rank to log at.
+            args: Additional args to pass to the underlying logging function.
+            kwargs: Any additional keyword args to pass to the underlying logging function.
+        """
+        if self.isEnabledFor(level):
+            msg, kwargs = self.process(msg, kwargs)
+            current_rank = getattr(rank_zero_only, "rank", None)
+            if current_rank is None:
+                raise RuntimeError(
+                    "The `rank_zero_only.rank` needs to be set before use"
+                )
+            msg = rank_prefixed_message(msg, current_rank)
+            if self.rank_zero_only:
+                if current_rank == 0:
+                    self.logger.log(level, msg, *args, **kwargs)
+            else:
+                if rank is None or current_rank == rank:
+                    self.logger.log(level, msg, *args, **kwargs)
+
+
+ranked_logger = RankedLogger(__name__, rank_zero_only=True)
+
+
+def configure_optimizer(
+    model: nn.Module,
+    weight_decay: float,
+    learning_rate: float,
+    betas: tuple[float, float],
+):
+    """Set up AdamW optimizer for model"""
+    # start with all of the candidate parameters
+    param_dict = {pn: p for pn, p in model.named_parameters() if p.requires_grad}
+
+    # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
+    # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
+    decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+    nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
+    optim_groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": nodecay_params, "weight_decay": 0.0},
+    ]
+    num_decay_params = sum(p.numel() for p in decay_params)
+    num_nodecay_params = sum(p.numel() for p in nodecay_params)
+    ranked_logger.info(
+        f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters"
+    )
+    ranked_logger.info(
+        f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters"
+    )
+
+    # Create AdamW optimizer and use the fused version if it is available
+    fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
+    use_fused = fused_available and torch.cuda.is_available()
+    extra_args = dict(fused=True) if use_fused else dict()
+    optimizer = torch.optim.AdamW(
+        optim_groups, lr=learning_rate, betas=betas, **extra_args
+    )
+    ranked_logger.info(f"using fused AdamW: {use_fused}")
+
+    return optimizer
+
+
+class LinearWarmupCosineDecayLRScheduler(LRScheduler):
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        *,
+        lr_max: float = 5e-4,
+        warmup_steps: int = 1000,
+        lr_decay_steps: int = 100_000,
+        lr_min: float = 1e-8,
+    ):
+        self.lr_max = lr_max
+        self.warmup_steps = warmup_steps
+        self.lr_decay_steps = lr_decay_steps
+        self.lr_min = lr_min
+        self.optimizer = optimizer
+        super().__init__(optimizer)
+
+    @staticmethod
+    def _get_lr(
+        step: int, lr_max: float, warmup_steps: int, lr_decay_steps: int, lr_min: float
+    ):
+        """Cosine learning rate scheduler with linear warmup"""
+        # 1) linear warmup for warmup_iters steps
+        if step < warmup_steps:
+            return lr_max * (step + 1) / (warmup_steps + 1)
+        # 2) if it > lr_decay_iters, return min learning rate
+        if step > lr_decay_steps:
+            return lr_min
+        # 3) in between, use cosine decay down to min learning rate
+        decay_ratio = (step - warmup_steps) / (lr_decay_steps - warmup_steps)
+        assert 0 <= decay_ratio <= 1
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # coeff ranges 0..1
+        return lr_min + coeff * (lr_max - lr_min)
+
+    def get_lr(self):
+        lr = self._get_lr(
+            step=self._step_count,
+            lr_max=self.lr_max,
+            warmup_steps=self.warmup_steps,
+            lr_decay_steps=self.lr_decay_steps,
+            lr_min=self.lr_min,
+        )
+        # Return a list with one learning rate for each parameter group
+        return [lr for _ in self.optimizer.param_groups]
+
+
+@dataclass
+class CheckpointConfig:
+    path: Path
+    reset_optimizer: bool = False
+
+
+# @dataclass
+# class TrainerState:
+#     model: _FabricModule | None
+#     optimizer: _FabricOptimizer | None
+#     scheduler: SchedulerConfig | None
+#     global_step: int = 0
+#     current_epoch: int = 0
+#     cfg: DictConfig = OmegaConf.create({})
+
+
+class FabricTrainer(ABC):
+    def __init__(
+        self,
+        *,
+        accelerator: str | Accelerator = "auto",
+        strategy: str | Strategy = "auto",
+        devices_per_node: list[int] | int | str = "auto",
+        num_nodes: int = 1,
+        precision: str | int = "32-true",
+        callbacks: BaseCallback | list[BaseCallback] | None = None,
+        loggers: Logger | list[Logger] | None = None,
+        max_epochs: int = 1000,
+        grad_accum_steps: int = 1,
+        validate_every_n_epochs: int = 1,
+        n_examples_per_epoch: int = 24_000,
+        output_dir: Path | str | None = None,
+        checkpoint_every_n_epochs: int = 1,
+        clip_grad_max_norm: float | None = None,
+        limit_train_batches: int | float = float("inf"),
+        limit_val_batches: int | float = float("inf"),
+        prevalidate: bool = False,
+        nccl_timeout: int = 3200,
+        find_unused_parameters: bool = False,
+    ) -> None:
+        """Base Trainer class built around Lightning Fabric.
+
+        Args:
+            accelerator: The hardware to run on. See (1) for details. Possible choices are:
+                ``"cpu"``, ``"cuda"``, ``"mps"``, ``"gpu"``, ``"tpu"``, ``"auto"``.
+            strategy: Strategy for how to run across multiple devices. See (1) for details. Possible choices are:
+                ``"dp"``, ``"ddp"``, ``"ddp_spawn"``, ``"deepspeed"``, ``"fsdp"``.
+            devices_per_node: Number of devices to train on per machine (``int``), which GPUs to train on (``list`` or ``str``), or ``"auto"``.
+                See (1) for details.
+                EXAMPLE: If you run on 2 nodes with 8 GPUs each, you would set ``devices_per_node=8``, not ``16``.
+            num_nodes: Number of machines (nodes) for distributed training (default: 1). See (1) for details.
+            precision: Double precision (``"64"``), full precision (``"32"``), half precision AMP (``"16-mixed"``),
+                or bfloat16 precision AMP (``"bf16-mixed"``). See (2) for details.
+            callbacks: A single callback or a list of callbacks, each inheriting the BaseCallback Abstract Base Class.
+            loggers:  A single logger or a list of loggers. See (3) for details.
+            max_epochs: Maximum number of epochs to train for (default: 1000).
+            grad_accum_steps: Number of batches to process before calling optimizer.step() (default: 1). See (4) for details on gradient accumulation in Fabric.
+            validate_every_n_epochs: Number of epochs between validation runs (default: 1).
+            n_examples_per_epoch: Number of examples to sample per epoch, across all GPUs. E.g., number of distinct examples that will
+                be "seen" by the model in a single epoch. If smaller than the the number implied by the dataloader, we will
+                alert a warning and use the smaller number.
+            output_dir: Directory to save checkpoints, metrics, intermediate validation strructures, etc. (default: None).
+            checkpoint_every_n_epochs: Number of epochs between saving checkpoints (default: 1).
+            clip_grad_max_norm: Maximum gradient norm to clip to (default: None). If None, no gradient clipping is performed.
+            limit_train_batches: Limit on the number of training batches per epoch (default: float("inf")).
+                Helpful for debugging; should NOT be used when training production models.
+            limit_val_batches: Limit on the number of validation batches per epoch (default: float("inf")).
+                Helpful for debugging; should NOT be used when training production models.
+            prevalidate: Whether to run validation before training starts (default: False).
+            nccl_timeout: Timeout for NCCL operations (default: 3200). Only used with DDP strategy.
+            find_unused_parameters: Whether to let DDP find and skip gradient synchronization for unused parameters in the model (default: False). NOTE: Setting to True will incur a performance penalty,
+                but allow for training for bespoke use cases where parts of the model are frozen.
+
+        References:
+            (1) Fabric Arguments (https://lightning.ai/docs/fabric/stable/api/fabric_args.html)
+            (2) Fabric Precision Documentation (https://lightning.ai/docs/fabric/stable/fundamentals/precision.html)
+            (3) Fabric Loggers (https://lightning.ai/docs/fabric/2.4.0/api/loggers.html)
+            (4) Efficient Gradient Accumulation (https://lightning.ai/docs/fabric/2.4.0/advanced/gradient_accumulation.html)
+        """
+        # DDP strategy requires a manual timeout higher than the default
+        if strategy == "ddp":
+            strategy = DDPStrategy(
+                timeout=timedelta(seconds=nccl_timeout),
+                find_unused_parameters=find_unused_parameters,
+            )
+
+        # See (1) for initialization arguments for Fabric()
+        self.fabric = L.Fabric(
+            accelerator=accelerator,
+            strategy=strategy,
+            devices=devices_per_node,
+            num_nodes=num_nodes,
+            precision=precision,
+            callbacks=callbacks,
+            loggers=loggers,
+        )
+
+        # Training
+        self.clip_grad_max_norm = clip_grad_max_norm
+        self.grad_accum_steps = grad_accum_steps
+
+        # Stopping
+        self.max_epochs = max_epochs
+        self.should_stop = False
+        self.n_examples_per_epoch = n_examples_per_epoch
+        self.limit_train_batches = limit_train_batches
+        self.limit_val_batches = limit_val_batches
+
+        # Validation
+        self.validate_every_n_epochs = validate_every_n_epochs
+        self.prevalidate = prevalidate
+
+        # Checkpoints
+        self.output_dir = Path(output_dir) if output_dir else None
+        self.checkpoint_every_n_epochs = checkpoint_every_n_epochs
+
+    def initialize_or_update_trainer_state(
+        self,
+        updates: dict,
+    ):
+        """Initialize or update the state dictionary for the trainer.
+
+        State keys:
+            model: The model to train.
+            optimizer: The optimizer to use with the model. May be None for validation/inference.
+            scheduler: Learning rate scheduler configuration (e.g., a LRScheduler with intervals/frequency). May be None for validation/inference or if no scheduler is used.
+            global_step: Global optimizer step; used by W&B logger, learning rate schedulers, etc. Default is 0.
+            current_epoch: Global epoch counter; used for validation, learning rate schedulers, checkpointing, etc. Default is 0.
+            cfg: The training configuration dictionary. Used for reinitializing the trainer with the same configuration
+                (for training or for inference). Default is an empty dictionary.
+        """
+        # Default values for the state
+        default_state = {
+            "model": None,  # dtype: _FabricModule | None
+            "optimizer": None,  # dtype: _FabricOptimizer | None
+            "scheduler": None,  # dtype: _FabricLRScheduler | None
+            "global_step": 0,  # dtype: int
+            "current_epoch": 0,  # dtype: int
+            "cfg": {},  # dtype: DictConfig | dict
+        }
+
+        # Initialize self.state with default values if it doesn't exist
+        if not hasattr(self, "state"):
+            self.state = default_state.copy()
+        else:
+            # Ensure existing state has all default keys
+            for key, value in default_state.items():
+                self.state.setdefault(key, value)
+
+        # Merge the updates into the existing state
+        self.state.update(updates)
+
+    def setup(
+        self,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer | None = None,
+        scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ) -> None:
+        """Setup the model, optimizer(s), and scheduler(s) with Fabric.
+
+        Note that we must call this method after constructing (instantiating) the model, optimizer(s), and scheduler(s).
+        For details on multi-model and multi-optimizer setups, see: https://lightning.ai/docs/fabric/2.2.3/advanced/multiple_setup.html
+        """
+        # ... setup the model and optimizer
+        if optimizer:
+            model, optimizer = self.fabric.setup(model, optimizer)
+        else:
+            model = self.fabric.setup(model)
+
+        # ... update the state dictionary (we avoid updating the state dictionary in-place, which is an anti-pattern)
+        self.initialize_or_update_trainer_state(
+            {
+                "model": model,
+                "optimizer": optimizer,
+                "scheduler": scheduler,
+            }
+        )
+
+    def fit(
+        self,
+        train_loader: torch.utils.data.DataLoader,
+        val_loaders: dict[str, torch.utils.data.DataLoader] | None = None,
+    ) -> None:
+        """Main entry point for training a model.
+
+        Args:
+            train_loader: Dataloader for training. Must have an iterable returning batches.
+            val_loaders: Dictionary of dataloaders for validation. The keys are the names of the loaders, and the values are the loaders themselves.
+            ckpt_config: Configuration for loading a checkpoint. May contain:
+                - ckpt_path: Path to either:
+                    (a) A previous checkpoint directory from which to resume training from. In this case, we will automatically load
+                        the latest checkpoint using `self.get_latest_checkpoint()`.
+                    (b) A specific checkpoint file to load. In this case, we will load the checkpoint from the specified file.
+                    If None, no checkpoint is loaded, and the model will be trained from scratch.
+                - reset_optimizer: Whether to reset the optimizer state when loading a checkpoint. If True, the optimizer will not be loaded from the checkpoint.
+        """
+        if not hasattr(self, "state"):
+            raise ValueError(
+                "State dictionary not found! You must call `setup()` before running fit()."
+            )
+        if "model" not in self.state:
+            raise ValueError(
+                "Model not found in state dictionary! You must call `setup()` before running fit()."
+            )
+        if "optimizer" not in self.state:
+            raise ValueError(
+                "Optimizer not found in state dictionary! You must call `setup()` before running fit()."
+            )
+        if "scheduler" not in self.state:
+            raise ValueError(
+                "Scheduler not found in state dictionary! You must call `setup()` before running fit()."
+            )
+
+        # (If we don't have enough examples to sample, we will log a warning and use the smaller number)
+        if len(train_loader) * self.fabric.world_size < self.n_examples_per_epoch:
+            ranked_logger.warning(
+                f"Number of examples per epoch ({self.n_examples_per_epoch}) exceeds the number of examples in the loader: "
+                f"({len(train_loader) * self.fabric.world_size}). Using the latter."
+            )
+            self.n_examples_per_epoch = len(train_loader) * self.fabric.world_size
+        self.n_batches_per_epoch = math.ceil(
+            self.n_examples_per_epoch / self.fabric.world_size
+        )
+
+        # ... setup training and validation dataloaders with Fabric
+        train_loader = self.fabric.setup_dataloaders(
+            # Our sampler is already distributed, so we don't need to wrap with a DistributedSampler
+            train_loader,
+            use_distributed_sampler=False,
+        )
+
+        if val_loaders is not None:
+            for key, loader in val_loaders.items():
+                val_loaders[key] = self.fabric.setup_dataloaders(
+                    loader, use_distributed_sampler=False
+                )
+
+        self.fabric.call("on_fit_start", trainer=self, model=self.state["model"])
+
+        # Prevalidate
+        if self.prevalidate and val_loaders:
+            # Temporarily decrement the current epoch, since we haven't done any training this epoch
+            self.state["current_epoch"] -= 1  # (Will be -1 if training from scratch)
+            ranked_logger.info(
+                f"Prevalidating with epoch {self.state['current_epoch']} before training; to avoid this behavior, set `prevalidate=False` in the Trainer config."
+            )
+            self.validation_loop(
+                val_loaders=val_loaders,
+                limit_batches=self.limit_val_batches,
+            )
+            self.state["current_epoch"] += 1  # (Restore the current epoch)
+
+        while not self.should_stop:
+            # ... train for one epoch
+            ranked_logger.info(
+                f"\n+ Starting epoch {self.state['current_epoch']}/{self.max_epochs - 1}\n"
+                f"+ Total examples per epoch (across all GPU): {self.n_examples_per_epoch}\n"
+                f"+ Examples per GPU (batches per epoch): {self.n_batches_per_epoch}\n"
+                f"+ Gradient accumulation steps: {self.grad_accum_steps}\n"
+                f"+ Expected optimizer steps per epoch: {self.n_batches_per_epoch // self.grad_accum_steps}\n"
+            )
+
+            self.train_loop(
+                train_loader=train_loader,
+                limit_batches=self.limit_train_batches,
+            )
+
+            ranked_logger.info(f"Finished epoch {self.state['current_epoch']}!")
+
+            # ... validate, if we're at the validation interval
+            if self.should_validate and val_loaders:
+                ranked_logger.info(
+                    f"Starting validation for epoch {self.state['current_epoch']}!"
+                )
+                self.validation_loop(
+                    val_loaders=val_loaders,
+                    limit_batches=self.limit_val_batches,
+                )
+
+            # ... save checkpoint, if we've reached the checkpoint interval
+            if self.state["current_epoch"] % self.checkpoint_every_n_epochs == 0:
+                self.save_checkpoint()
+
+            # ... increment the epoch
+            self.state["current_epoch"] += 1
+
+            # Stopping conditions
+            if (
+                self.max_epochs is not None
+                and self.state["current_epoch"] >= self.max_epochs
+            ):
+                self.should_stop = True
+
+        # Reset for next `fit()` call
+        self.should_stop = False
+
+        self.fabric.call("on_fit_end", trainer=self)
+
+    def train_loop(
+        self,
+        *,
+        train_loader: _FabricDataLoader,
+        limit_batches: int | float = float("inf"),
+    ):
+        """Train model for a single epoch.
+
+        Args:
+            train_loader: Dataloader for training.
+            limit_batches: Limit on the batches during this training epoch. If greater than the number of batches in the
+                `train_loader`, this argument has no effect. Helpful for debugging; should NOT be used when training production models.
+        """
+        # -- alias table -----------------------------
+        model = self.state["model"]
+        optimizer = self.state["optimizer"]
+        scheduler = self.state.get("scheduler", None)
+        fabric = self.fabric
+        call = fabric.call
+        # --------------------------------------------
+
+        assert model.training
+
+        call("on_train_epoch_start", trainer=self)
+        n_batches = len(train_loader)
+        train_iter = iter(train_loader)
+        call("on_after_train_loader_init", trainer=self)
+
+        batch_idx_progress = tqdm.trange(
+            n_batches,
+            desc=f"Epoch {self.state.get('current_epoch', 0)}",
+            leave=False,
+            mininterval=1,
+            position=1,
+            disable=not self.fabric.is_global_zero,
+        )
+        for batch_idx in batch_idx_progress:
+            # (End epoch if stopping training completely or maximum desired batches for this epoch reached)
+            if self.should_stop or batch_idx >= limit_batches:
+                break
+
+            call("on_train_batch_start", batch_idx=batch_idx, trainer=self)
+
+            batch = next(train_iter)
+
+            call(
+                "on_after_train_loader_iter",
+                batch=batch,
+                batch_idx=batch_idx,
+                trainer=self,
+            )
+
+            # Optimizer should step if we've accumulated the desired number of gradients
+            should_optimizer_step = (batch_idx + 1) % self.grad_accum_steps == 0
+
+            train_step_output = self.training_step(
+                batch=batch,
+                batch_idx=batch_idx,
+                is_accumulating=not should_optimizer_step,
+            )
+            loss = train_step_output.get("loss")
+            outputs = train_step_output.get("outputs")
+
+            if should_optimizer_step:
+                fabric.call(
+                    "on_before_optimizer_step",
+                    optimizer=optimizer,
+                    trainer=self,
+                )
+
+                # ... clip gradients, if applicable
+                if self.clip_grad_max_norm is not None:
+                    fabric.clip_gradients(
+                        module=model,
+                        optimizer=optimizer,
+                        max_norm=self.clip_grad_max_norm,
+                    )
+
+                # ... step the optimizer
+                optimizer.step()
+
+                # ... zero gradients
+                optimizer.zero_grad()
+
+                # ... update EMA parameters, if applicable
+                if hasattr(model, "update"):
+                    model.update()
+
+                fabric.call(
+                    "on_after_optimizer_step",
+                    optimizer=optimizer,
+                    trainer=self,
+                )
+
+                # ... step the LR scheduler
+                if scheduler:
+                    scheduler.step()
+
+            fabric.call(
+                "on_train_batch_end",
+                outputs=outputs,
+                loss=loss,
+                batch=batch,
+                batch_idx=batch_idx,
+                trainer=self,
+            )
+
+            # ... increment the global step, if optimizer stepped
+            # NOTE: Each node maintains its own global step
+            self.state["global_step"] += int(should_optimizer_step)
+
+        fabric.call("on_train_epoch_end", trainer=self)
+
+    def validation_loop(
+        self,
+        *,
+        val_loaders: dict[str, _FabricDataLoader],
+        limit_batches: int | float = float("inf"),
+    ):
+        """Run validation loop for a single validation epoch.
+
+        Args:
+            val_loader: Dictionary of Dataloaders (more precisely, _FabricDataLoader) for validation.
+            limit_batches: Limit on the batches during this validation epoch. If greater than the number of batches in the
+                `val_loader`, this argument has no effect. Helpful for debugging; should NOT be used for production.
+        """
+        # ... set model to evaluation mode
+        self.state["model"].eval()
+
+        with torch.no_grad():
+            # ... assert we're in evaluation mode
+            assert not self.state["model"].training
+
+            self.fabric.call("on_validation_epoch_start", trainer=self)
+
+            # ... iterate over all validation loaders
+            for val_loader_name, val_loader in val_loaders.items():
+                ranked_logger.info(
+                    f"Running validation on dataset: {val_loader_name}, with {len(val_loader)} batches, with world_size={self.fabric.world_size}."
+                )
+
+                for batch_idx, batch in enumerate(val_loader):
+                    # ... end validation epoch if stopping training completely or maximum desired batches for this epoch reached
+                    if self.should_stop or batch_idx >= limit_batches:
+                        break
+
+                    self.fabric.call(
+                        "on_validation_batch_start",
+                        batch=batch,
+                        batch_idx=batch_idx,
+                        num_batches=len(val_loader),
+                        trainer=self,
+                        dataset_name=val_loader_name,
+                    )
+
+                    validation_result = self.validation_step(
+                        batch=batch,
+                        batch_idx=batch_idx,
+                    )
+
+                    self.fabric.call(
+                        "on_validation_batch_end",
+                        outputs=validation_result,
+                        batch=batch,
+                        batch_idx=batch_idx,
+                        num_batches=len(val_loader),
+                        trainer=self,
+                        dataset_name=val_loader_name,
+                    )
+
+            self.fabric.call("on_validation_epoch_end", trainer=self)
+
+            # ... reset the model to training mode
+            self.state["model"].train()
+
+    def validate(
+        self,
+        val_loaders: dict,
+        ckpt_path: Path | str,
+    ) -> None:
+        """Validate a model using the given dataloaders and checkpoint.
+
+        Args:
+            model: The PyTorch model to validate.
+            val_loaders: A dictionary of dataloaders for validation, where keys are names and values are dataloaders.
+            ckpt_path: Path to a specific checkpoint file to load. If None, the model will be validated as is.
+        """
+        assert hasattr(self, "state") and "model" in self.state, (
+            "Model not found in state dictionary! You must call `instantiate_model()` before running validate()."
+        )
+
+        self.setup()
+
+        self.load_checkpoint(ckpt_path)
+
+        # Setup validation dataloaders with Fabric
+        for key, loader in val_loaders.items():
+            val_loaders[key] = self.fabric.setup_dataloaders(
+                loader, use_distributed_sampler=False
+            )
+
+        # Run the validation loop
+        self.validation_loop(
+            val_loaders=val_loaders, limit_batches=self.limit_val_batches
+        )
+
+    def save_checkpoint(self) -> None:
+        """Saves a checkpoint with current state to `self.output_dir/ckpt`.
+
+        If no output directory is specified, then no checkpoint is saved.
+        """
+        # No checkpoint directory; skip saving
+        if not self.output_dir:
+            ranked_logger.warning(
+                "No output directory specified; skipping model checkpointing of state dictionary."
+            )
+            return
+
+        # (Provide a hook to modify the state before saving)
+        self.fabric.call("on_save_checkpoint", state=self.state, trainer=self)
+
+        # ... construct the checkpoint file path using Path
+        checkpoint_file = (
+            self.output_dir / "ckpt" / f"epoch-{self.state['current_epoch']:04d}.ckpt"
+        )
+
+        # NOTE: Fabric's `save()` will call the `state_dict()` method on the model, optimizer, and scheduler
+        self.fabric.save(checkpoint_file, self.state)
+        ranked_logger.info(f"Saved checkpoint to: {checkpoint_file}")
+
+    @property
+    def should_validate(self) -> bool:
+        """Whether to currently run validation."""
+        return self.state["current_epoch"] % self.validate_every_n_epochs == 0
+
+    # --- METHODS TO IMPLEMENT ---
+
+    @abstractmethod
+    def training_step(
+        self,
+        batch: Any,
+        batch_idx: int,
+        is_accumulating: bool,
+    ) -> dict[str, Any]:
+        """Training step, running forward and backward passes.
+
+        Args:
+            batch: The current batch; can be of any form.
+            batch_idx: The index of the current batch.
+            is_accumulating: Whether we are accumulating gradients (i.e., not yet calling optimizer.step()).
+                If this is the case, we should skip the synchronization during the backward pass.
+
+        Returns:
+            torch.Tensor | Mapping[str, Any]: The loss tensor or a dictionary containing the loss tensor.
+        """
+        pass
+
+    @abstractmethod
+    def validation_step(
+        self,
+        batch: Any,
+        batch_idx: int,
+        val_loader_name: str | None = None,
+    ) -> dict:
+        """Validation step, running forward pass.
+
+        Args:
+            batch: The current batch; can be of any form.
+            batch_idx: The index of the current batch (within that validation loader).
+            val_loader_name: The name of the validation loader, if applicable.
+
+        Returns:
+            dict: A dictionary containing the output of the designated validation metrics.
+        """
+        pass

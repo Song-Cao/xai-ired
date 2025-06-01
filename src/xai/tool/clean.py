@@ -59,21 +59,21 @@ def clean_gpu_cache() -> None:
     making it safe to use even when PyTorch is not installed.
     Supports both NVIDIA CUDA and Apple Silicon MPS backends.
     """
-    torch_module = sys.modules.get("torch")
-    if not torch_module:
+    torch_ = sys.modules.get("torch")
+    if not torch_:
         return
 
     # Clean CUDA cache (NVIDIA GPUs)
-    if hasattr(torch_module, "cuda"):
-        cuda_module = torch_module.cuda
+    if hasattr(torch_, "cuda"):
+        cuda_module = torch_.cuda
         if hasattr(cuda_module, "empty_cache") and cuda_module.is_available():
             cuda_module.empty_cache()
 
     # Clean MPS cache (Apple Silicon)
-    if hasattr(torch_module, "mps"):
-        mps_module = torch_module.mps
-        if hasattr(mps_module, "empty_cache") and mps_module.is_available():
-            mps_module.empty_cache()
+    if hasattr(torch_, "mps"):
+        mps_module = torch_.mps
+        if hasattr(mps_module, "empty_cache") and torch_.backends.mps.is_available():
+            torch_.mps.empty_cache()
 
 
 def clean() -> None:

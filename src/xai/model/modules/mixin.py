@@ -2,7 +2,6 @@ from collections.abc import Callable
 from functools import cached_property
 from typing import Any
 
-
 from jaxtyping import Float
 from torch import Tensor
 
@@ -11,6 +10,7 @@ class SummaryMixin:
     def summary(self, *args, **kwargs):
         try:
             import torchinfo
+
             return torchinfo.summary(self, *args, **kwargs)
         except ImportError:
             raise ImportError(

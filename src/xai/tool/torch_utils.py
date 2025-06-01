@@ -38,6 +38,7 @@ def get_device(
             backend == "mps"
             and hasattr(torch.backends, "mps")
             and torch.backends.mps.is_available()
+            and torch.backends.mps.is_built()
         ):
             return torch.device("mps")
         elif backend == "cpu":
