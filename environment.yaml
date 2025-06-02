@@ -16,7 +16,7 @@ dependencies:
   - pytest
 
   # Data wrangling
-  - numpy
+  - numpy<2.0
   - pandas
   - scipy
   - biotite
