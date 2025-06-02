@@ -43,12 +43,15 @@ class BaseCallback(ABC):
     ):
         pass
 
-    def on_after_train_loader_init(self, *, trainer: Any | None = None, **kwargs):
+    def on_after_train_loader_iter(self, *, trainer: Any | None = None, **kwargs):
         pass
 
-    def on_after_train_loader_iter(
+    def on_after_train_loader_next(
         self, *, batch: Any, batch_idx: int, trainer: Any | None = None, **kwargs
     ):
+        pass
+
+    def on_after_train_step(self, **kwargs):
         pass
 
     def on_before_optimizer_step(
@@ -59,6 +62,7 @@ class BaseCallback(ABC):
     def on_after_optimizer_step(
         self, *, optimizer: _FabricOptimizer, trainer: Any | None = None, **kwargs
     ):
+        """WARNING: Do not call this directly. The _FabricOptimizer will call this automatically at the end of optimizer.step()"""
         pass
 
     def on_train_batch_end(
@@ -186,38 +190,43 @@ class TrackerCache:
             self.cache[key].extend(values)
 
 
-# class TrainingHealthPrinter(BaseCallback):
-#     """Fabric callback to print training health metrics."""
+class TimingCallback(BaseCallback):
+    """Fabric callback to print timing metrics."""
 
-#     def __init__(self, log_freq: int = 100):
-#         super().__init__()
-#         self.log_freq = log_freq
-#         self.timers = defaultdict(Timer)
+    def __init__(self, **kwargs):
+        from xai.tool.torch_utils import Timers
 
-#     def on_train_batch_start(self, *, batch: Any, batch_idx: int, trainer: Any | None = None):
-#         self.timers.start("train_step", "dataloader_iter")
+        super().__init__()
+        self.log_freq = kwargs.get("log_freq", 100)
+        self.timers = Timers()
 
-#     def on_after_dataloader_iter(self, *, batch: Any, batch_idx: int, trainer: Any | None = None):
-#         self.timers.stop("dataloader_iter")
-#         self.timers.start("train_step")
+    def on_train_epoch_start(self, **kwargs):
+        self.timers.start("train_loader_iter")
 
-#     def on_before_optimizer_step(self, *, optimizer: _FabricOptimizer, trainer: Any | None = None):
-#         self.timers.stop("train_step")
-#         self.timers.start("optimizer_step")
-#         # Compute total gradient norm across all parameters
-#         grad_norm = torch.norm(
-#             torch.stack([
-#                 torch.norm(p.grad.detach())
-#                 for p in optimizer.param_groups[0]["params"]
-#                 if p.grad is not None
-#             ])
-#         ).item()
+    def on_after_train_loader_iter(self, **kwargs):
+        self.timers.stop("train_loader_iter")
 
-#     def on_after_optimizer_step(self, *, optimizer: _FabricOptimizer, trainer: Any | None = None):
-#         self.timers.stop("optimizer_step")
+    def on_train_batch_start(self, **kwargs):
+        self.timers.start("train_step", "train_loader_next")
 
-#     def on_train_batch_end(self, *, outputs: Any, batch: Any, batch_idx: int, trainer: Any | None = None):
-#         self.timers.stop("train_step")
+    def on_after_train_loader_next(self, **kwargs):
+        self.timers.start("forward_loss_backward")
+        self.timers.stop("train_loader_next")
+
+    def on_after_train_step(self, **kwargs):
+        self.timers.stop("forward_loss_backward")
+
+    def on_before_optimizer_step(self, **kwargs):
+        self.timers.start("optimizer_step")
+
+    def on_after_optimizer_step(self, **kwargs):
+        self.timers.stop("optimizer_step")
+
+    def on_train_batch_end(self, trainer, **kwargs):
+        self.timers.stop("train_step")
+        if trainer.state.get("global_step", 0) % self.log_freq == 0:
+            timings = self.timers.elapsed(*self.timers.timers.keys(), reset=True)
+            trainer.fabric.log_dict(timings, step=trainer.state.get("global_step", 0))
 
 
 class TrainingHealthTracker(BaseCallback):

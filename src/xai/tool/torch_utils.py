@@ -50,38 +50,39 @@ def get_device(
 class Timer:
     """Timer."""
 
-    def __init__(self, name):
+    def __init__(self, name, use_barrier: bool = True):
         self.name_ = name
         self.elapsed_ = 0.0
         self.started_ = False
         self.start_time = time.time()
+        self.use_barrier = use_barrier
 
-    def start(self):
+    def start(self) -> None:
         """Start the timer."""
-        assert not self.started_, "timer has already been started"
-        if torch.cuda.is_available():
+        assert not self.started_, f"timer {self.name_} has already been started"
+        if self.use_barrier and torch.cuda.is_available():
             torch.cuda.synchronize()
-        elif torch.backends.mps.is_available():
+        elif self.use_barrier and torch.backends.mps.is_available():
             torch.mps.synchronize()
         self.start_time = time.time()
         self.started_ = True
 
-    def stop(self):
+    def stop(self) -> None:
         """Stop the timer."""
-        assert self.started_, "timer is not started"
-        if torch.cuda.is_available():
+        assert self.started_, f"timer {self.name_} is not started"
+        if self.use_barrier and torch.cuda.is_available():
             torch.cuda.synchronize()
-        elif torch.backends.mps.is_available():
+        elif self.use_barrier and torch.backends.mps.is_available():
             torch.mps.synchronize()
         self.elapsed_ += time.time() - self.start_time
         self.started_ = False
 
-    def reset(self):
+    def reset(self) -> None:
         """Reset timer."""
         self.elapsed_ = 0.0
         self.started_ = False
 
-    def elapsed(self, reset=True):
+    def elapsed(self, reset: bool = True) -> float:
         """Calculate the elapsed time."""
         started_ = self.started_
         # If the timing in progress, end it first.
@@ -101,44 +102,25 @@ class Timer:
 class Timers:
     """Group of timers."""
 
-    def __init__(self, use_wandb: bool = False, tensorboard_writer=None):
+    def __init__(self):
         self.timers = {}
-        self.use_wandb = use_wandb
-        self.tensorboard_writer = tensorboard_writer
 
-    def __call__(self, name):
+    def __call__(self, name, use_barrier: bool = True) -> Timer:
         if name not in self.timers:
-            self.timers[name] = Timer(name)
+            self.timers[name] = Timer(name, use_barrier=use_barrier)
         return self.timers[name]
 
-    def write(self, names, iteration, normalizer=1.0, reset=False):
-        """Write timers to a tensorboard writer"""
-        # currently when using add_scalars,
-        # torch.utils.add_scalars makes each timer its own run, which
-        # pollutes the runs list, so we just add each as a scalar
-        assert normalizer > 0.0
+    def start(self, *names) -> None:
         for name in names:
-            value = self.timers[name].elapsed(reset=reset) / normalizer
+            self(name).start()
 
-            if self.tensorboard_writer:
-                self.tensorboard_writer.add_scalar(f"timers/{name}", value, iteration)
-
-            if self.use_wandb:
-                wandb.log({f"timers/{name}": value}, step=iteration)
-
-    def log(self, names, normalizer=1.0, reset=True):
-        """Log a group of timers."""
-        assert normalizer > 0.0
-        string = "time (ms)"
+    def stop(self, *names) -> None:
         for name in names:
-            elapsed_time = self.timers[name].elapsed(reset=reset) * 1000.0 / normalizer
-            string += f" | {name}: {elapsed_time:.2f}"
-        if torch.distributed.is_initialized():
-            if torch.distributed.get_rank() == 0:
-                print(string, flush=True)
-        else:
-            print(string, flush=True)
+            self.timers[name].stop()
 
-    def reset(self, names):
+    def reset(self, *names) -> None:
         for name in names:
             self.timers[name].reset()
+
+    def elapsed(self, *names, reset: bool = True) -> dict[str, float]:
+        return {name: self.timers[name].elapsed(reset=reset) for name in names}

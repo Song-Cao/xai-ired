@@ -18,19 +18,41 @@ from typing import Any
 
 import lightning as L
 import torch
-import tqdm
 from lightning.fabric.accelerators import Accelerator
 from lightning.fabric.loggers import Logger
 from lightning.fabric.strategies import DDPStrategy, Strategy
 from lightning.fabric.wrappers import (
     _FabricDataLoader,
 )
-from lightning_fabric.utilities import rank_zero_only
 from lightning_utilities.core.rank_zero import rank_prefixed_message
-from torch import nn
+from torch import Tensor, nn
 from torch.optim.lr_scheduler import LRScheduler
 
 from xai.callbacks import BaseCallback
+
+
+def get_rank() -> int:
+    """Get the rank of the current process. Always returns 0 if not distributed."""
+    if torch.distributed.is_initialized():
+        return torch.distributed.get_rank()
+    else:
+        return 0
+
+
+def print_rank_0(*message: Any):
+    if get_rank() == 0:
+        print(*message, flush=True)
+
+
+def compute_grad_norm(model: nn.Module) -> Tensor:
+    """Compute grad norm on the fly for all trainable parameters"""
+    norm_squared = torch.tensor(0.0, device=model.device, dtype=torch.float32)
+
+    for p in model.parameters():
+        if p.grad is not None:
+            norm_squared += p.grad.detach().to(torch.float32).pow(2).sum()
+
+    return norm_squared.sqrt()
 
 
 class RankedLogger(logging.LoggerAdapter):
@@ -48,9 +70,10 @@ class RankedLogger(logging.LoggerAdapter):
         """Initializes a multi-GPU-friendly python command line logger that logs on all processes
         with their rank prefixed in the log message.
 
-        :param name: The name of the logger. Default is ``__name__``.
-        :param rank_zero_only: Whether to force all logs to only occur on the rank zero process. Default is `False`.
-        :param extra: (Optional) A dict-like object which provides contextual information. See `logging.LoggerAdapter`.
+        Args:
+            name: The name of the logger. Default is ``__name__``.
+            rank_zero_only: Whether to force all logs to only occur on the rank zero process. Default is `False`.
+            extra: (Optional) A dict-like object which provides contextual information. See `logging.LoggerAdapter`.
         """
         logger = logging.getLogger(name)
         super().__init__(logger=logger, extra=extra)
@@ -59,32 +82,29 @@ class RankedLogger(logging.LoggerAdapter):
     def log(
         self, level: int, msg: str, rank: int | None = None, *args, **kwargs
     ) -> None:
-        """
-        Delegate a log call to the underlying logger, after prefixing its message with the rank
-        of the process it's being logged from. If `'rank'` is provided, then the log will only
-        occur on that rank/process.
+        """Delegate a log call to the underlying logger, after prefixing its message with the rank
+        of the process it's being logged from.
+
+        If `'rank'` is provided, then the log will only occur on that rank/process.
 
         Args:
-            level (int): The level to log at. Look at `logging.__init__.py` for more information.
-            msg (str): The message to log.
-            rank (Optional[int]): The rank to log at.
-            args: Additional args to pass to the underlying logging function.
-            kwargs: Any additional keyword args to pass to the underlying logging function.
+            level: The level to log at. Look at `logging.__init__.py` for more information.
+            msg: The message to log.
+            rank: The rank to log at. If None, logs on all ranks.
+            *args: Additional args to pass to the underlying logging function.
+            **kwargs: Any additional keyword args to pass to the underlying logging function.
         """
-        if self.isEnabledFor(level):
-            msg, kwargs = self.process(msg, kwargs)
-            current_rank = getattr(rank_zero_only, "rank", None)
-            if current_rank is None:
-                raise RuntimeError(
-                    "The `rank_zero_only.rank` needs to be set before use"
-                )
-            msg = rank_prefixed_message(msg, current_rank)
-            if self.rank_zero_only:
-                if current_rank == 0:
-                    self.logger.log(level, msg, *args, **kwargs)
-            else:
-                if rank is None or current_rank == rank:
-                    self.logger.log(level, msg, *args, **kwargs)
+        should_log = self.isEnabledFor(level) and (
+            not self.rank_zero_only or get_rank() == 0
+        )
+        if not should_log:
+            # ... early exit
+            return
+
+        msg, kwargs = self.process(msg, kwargs)
+        current_rank = get_rank()
+        msg = rank_prefixed_message(msg, current_rank)
+        self.logger.log(level, msg, *args, **kwargs)
 
 
 ranked_logger = RankedLogger(__name__, rank_zero_only=True)
@@ -389,6 +409,7 @@ class FabricTrainer(ABC):
             )
 
         # (If we don't have enough examples to sample, we will log a warning and use the smaller number)
+        print_rank_0("... setting up dataloaders")
         if len(train_loader) * self.fabric.world_size < self.n_examples_per_epoch:
             ranked_logger.warning(
                 f"Number of examples per epoch ({self.n_examples_per_epoch}) exceeds the number of examples in the loader: "
@@ -416,6 +437,7 @@ class FabricTrainer(ABC):
 
         # Prevalidate
         if self.prevalidate and val_loaders:
+            print_rank_0("... prevalidating")
             # Temporarily decrement the current epoch, since we haven't done any training this epoch
             self.state["current_epoch"] -= 1  # (Will be -1 if training from scratch)
             ranked_logger.info(
@@ -427,6 +449,7 @@ class FabricTrainer(ABC):
             )
             self.state["current_epoch"] += 1  # (Restore the current epoch)
 
+        print_rank_0("... starting training")
         while not self.should_stop:
             # ... train for one epoch
             ranked_logger.info(
@@ -499,17 +522,9 @@ class FabricTrainer(ABC):
         call("on_train_epoch_start", trainer=self)
         n_batches = len(train_loader)
         train_iter = iter(train_loader)
-        call("on_after_train_loader_init", trainer=self)
+        call("on_after_train_loader_iter", trainer=self)
 
-        batch_idx_progress = tqdm.trange(
-            n_batches,
-            desc=f"Epoch {self.state.get('current_epoch', 0)}",
-            leave=False,
-            mininterval=1,
-            position=1,
-            disable=not self.fabric.is_global_zero,
-        )
-        for batch_idx in batch_idx_progress:
+        for batch_idx in range(n_batches):
             # (End epoch if stopping training completely or maximum desired batches for this epoch reached)
             if self.should_stop or batch_idx >= limit_batches:
                 break
@@ -519,7 +534,7 @@ class FabricTrainer(ABC):
             batch = next(train_iter)
 
             call(
-                "on_after_train_loader_iter",
+                "on_after_train_loader_next",
                 batch=batch,
                 batch_idx=batch_idx,
                 trainer=self,
@@ -536,6 +551,15 @@ class FabricTrainer(ABC):
             loss = train_step_output.get("loss")
             outputs = train_step_output.get("outputs")
 
+            fabric.call(
+                "on_after_train_step",
+                outputs=outputs,
+                loss=loss,
+                batch=batch,
+                batch_idx=batch_idx,
+                trainer=self,
+            )
+
             if should_optimizer_step:
                 fabric.call(
                     "on_before_optimizer_step",
@@ -543,15 +567,21 @@ class FabricTrainer(ABC):
                     trainer=self,
                 )
 
-                # ... clip gradients, if applicable
+                # ... get grad norm and clip gradients, if applicable
                 if self.clip_grad_max_norm is not None:
-                    fabric.clip_gradients(
+                    grad_norm = fabric.clip_gradients(
                         module=model,
                         optimizer=optimizer,
                         max_norm=self.clip_grad_max_norm,
-                    )
+                    ).item()
+                else:
+                    # ... get grad norm
+                    grad_norm = compute_grad_norm(model).item()
+                fabric.log("grad_norm", grad_norm, step=self.state["global_step"])
+                print_rank_0(f"grad_norm: {grad_norm}")
 
                 # ... step the optimizer
+                # NOTE: This automatically calls `on_after_optimizer_step`, so we do not manually call it here
                 optimizer.step()
 
                 # ... zero gradients
@@ -560,12 +590,6 @@ class FabricTrainer(ABC):
                 # ... update EMA parameters, if applicable
                 if hasattr(model, "update"):
                     model.update()
-
-                fabric.call(
-                    "on_after_optimizer_step",
-                    optimizer=optimizer,
-                    trainer=self,
-                )
 
                 # ... step the LR scheduler
                 if scheduler:
@@ -726,7 +750,7 @@ class FabricTrainer(ABC):
                 If this is the case, we should skip the synchronization during the backward pass.
 
         Returns:
-            torch.Tensor | Mapping[str, Any]: The loss tensor or a dictionary containing the loss tensor.
+            Tensor | Mapping[str, Any]: The loss tensor or a dictionary containing the loss tensor.
         """
         pass
 
