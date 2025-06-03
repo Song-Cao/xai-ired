@@ -1,14 +1,21 @@
-import time
-from collections.abc import Sequence
-from typing import Any
-import socket
-import os
 import logging
+import os
+import socket
+import time
+import warnings
+from collections.abc import Sequence
+from contextlib import contextmanager
+from typing import Any
+
 import torch
+from toolz import valmap
 from torch import Tensor, nn
+from torch._prims_common import DeviceLikeType
+from torch.types import _dtype
 
 
 def get_memory_usage(device: torch.device) -> float:
+    """Returns the amount of memory allocated on the given device in GB."""
     if device.type == "cuda":
         return torch.cuda.memory_allocated() / 1024**3
     elif device.type == "mps":
@@ -49,6 +56,16 @@ def get_device(
             return torch.device("cpu")
 
     raise ValueError("No supported device found")
+
+
+def device_of(obj: Any) -> torch.device:
+    """Get the device of a PyTorch object, e.g. a `nn.Module` or a `Tensor`."""
+    if hasattr(obj, "device"):
+        return obj.device
+    elif hasattr(obj, "parameters"):
+        return next(obj.parameters()).device
+    else:
+        raise ValueError(f"Unsupported type: {type(obj)}")
 
 
 def get_rank() -> int:
@@ -206,3 +223,139 @@ class RankedLogger(logging.LoggerAdapter):
         pid = os.getpid()
         msg = f"[{hostname}:{pid}|rank {current_rank}]: {msg}"
         self.logger.log(level, msg, *args, **kwargs)
+
+
+@contextmanager
+def _suppress_tracer_warnings():
+    """
+    Context manager to temporarily suppress known warnings in torch.jit.trace().
+    Note: Cannot use catch_warnings because of https://bugs.python.org/issue29672
+
+    References:
+        - https://github.com/NVlabs/edm2/blob/main/torch_utils/misc.py
+    """
+    tracer_warning_filter = ("ignore", None, torch.jit.TracerWarning, None, 0)
+    warnings.filters.insert(0, tracer_warning_filter)
+    yield
+    warnings.filters.remove(tracer_warning_filter)
+
+
+def assert_shape(tensor: Tensor, ref_shape: Sequence[int | None]):
+    """
+    Assert that the shape of a tensor matches the given list of integers.
+    None indicates that the size of a dimension is allowed to vary.
+    Performs symbolic assertion when used in torch.jit.trace().
+
+    Args:
+        - tensor (Tensor): The tensor to check the shape of.
+        - ref_shape (Sequence[int | None]): The expected shape of the tensor.
+
+    References:
+        - https://github.com/NVlabs/edm2/blob/main/torch_utils/misc.py
+    """
+
+    if tensor.ndim != len(ref_shape):
+        raise AssertionError(
+            f"Wrong number of dimensions: got {tensor.ndim}, expected {len(ref_shape)}"
+        )
+
+    for idx, (size, ref_size) in enumerate(zip(tensor.shape, ref_shape, strict=False)):
+        if tensor.ndim != len(ref_shape):
+            raise AssertionError(
+                f"Wrong number of dimensions: got {tensor.ndim}, expected {len(ref_shape)}"
+            )
+
+        for idx, (size, ref_size) in enumerate(
+            zip(tensor.shape, ref_shape, strict=False)
+        ):
+            if ref_size is None:
+                pass
+            elif isinstance(ref_size, torch.Tensor):
+                with (
+                    _suppress_tracer_warnings()
+                ):  # as_tensor results are registered as constants
+                    torch._assert(
+                        torch.equal(torch.as_tensor(size), ref_size),
+                        f"Wrong size for dimension {idx}",
+                    )
+            elif isinstance(size, torch.Tensor):
+                with (
+                    _suppress_tracer_warnings()
+                ):  # as_tensor results are registered as constants
+                    torch._assert(
+                        torch.equal(size, torch.as_tensor(ref_size)),
+                        f"Wrong size for dimension {idx}: expected {ref_size}",
+                    )
+            elif size != ref_size:
+                raise AssertionError(
+                    f"Wrong size for dimension {idx}: got {size}, expected {ref_size}"
+                )
+
+
+def assert_same_shape(tensor: Tensor, ref_tensor: Tensor) -> None:
+    """Assert that two tensors have the same shape."""
+    assert_shape(tensor, ref_tensor.shape)
+
+
+def map_to(
+    x: Any,
+    *,
+    device: DeviceLikeType | None = None,
+    dtype: _dtype | None = None,
+    non_blocking: bool = False,
+    **to_kwargs,
+) -> Any:
+    """
+    Recursively applies the `.to()` method to all tensors in a nested structure.
+
+    This function handles nested structures such as dictionaries and lists, applying the `.to()` method
+    to any PyTorch tensors while leaving other types unchanged.
+
+    NOTE: If you are instantiating a new tensor, you should use the `device` and `dtype` arguments
+    instead of calling `map_to()` on the tensor.
+    (https://pytorch.org/tutorials/recipes/recipes/tuning_guide.html#create-tensors-directly-on-the-target-device)
+
+
+    Args:
+        - x (Any): The input structure, which can be a tensor, dictionary, list, or any other type.
+        - device (DeviceLikeType | None): The target device to move tensors to (e.g., 'cpu', 'cuda').
+        - dtype (_dtype | None): The target dtype to cast tensors to.
+        - non_blocking (bool): Whether to use non-blocking transfers when possible.
+        - **to_kwargs: Additional keyword arguments to pass to the `.to()` method.
+
+    Returns:
+        - Any: The input structure with all contained tensors processed by the `.to()` method.
+
+    Example:
+        >>> data = {"tensor": torch.tensor([1, 2, 3]), "list": [torch.tensor([4, 5]), "string"]}
+        >>> map_to(data, device="cuda", dtype=torch.float32)
+        {'tensor': tensor([1., 2., 3.], device='cuda:0', dtype=torch.float32),
+         'list': [tensor([4., 5.], device='cuda:0', dtype=torch.float32), 'string']}
+    """
+    if device is None and dtype is None:
+        raise ValueError("Must provide at least one of `device` or `dtype`")
+
+    if isinstance(x, dict):
+        return valmap(
+            lambda v: map_to(
+                v, device=device, dtype=dtype, non_blocking=non_blocking, **to_kwargs
+            ),
+            x,
+        )
+    elif isinstance(x, (list, tuple)):
+        return type(x)(
+            map(
+                lambda v: map_to(
+                    v,
+                    device=device,
+                    dtype=dtype,
+                    non_blocking=non_blocking,
+                    **to_kwargs,
+                ),
+                x,
+            )
+        )
+    elif isinstance(x, Tensor):
+        return x.to(device=device, dtype=dtype, non_blocking=non_blocking, **to_kwargs)
+    else:
+        return x
