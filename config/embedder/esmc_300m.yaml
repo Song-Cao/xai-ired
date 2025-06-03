@@ -1,6 +1,8 @@
 name: esmc_300m
 device: cpu
 
+n_channels: 960
+
 cache:
   path: processed/embeddings_srired_chx_cpa_esmc_300m.h5
   cache_size: 1000

@@ -3,6 +3,7 @@ name: extrapolate_from_doubles
 paths:
   data: processed/srired_chx_cpa_ngs_fitness_merged_v2025-05-28.csv
 
+symmetric: True
 split:
   train:
   # used to construct a query with ' & ' between each element

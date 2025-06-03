@@ -7,7 +7,7 @@ defaults:
   - task: extrapolate_from_doubles
   - loader: default
   - logger: default
-  - model: none
+  - model: ???
   - trainer: default
   - paths: m1
   # - callbacks: default

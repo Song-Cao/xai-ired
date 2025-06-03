@@ -1,0 +1,2 @@
+_target_: xai.model.dyab.DyAbModel
+input_channels: ${embedder.n_channels}

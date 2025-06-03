@@ -10,10 +10,10 @@ import torch.nn as nn
 from loguru import logger
 from omegaconf import OmegaConf, open_dict
 
+import xai.tool.nn_analysis as nna
 from xai.callbacks import (
     ModelSummaryCallback,
     PrintCallback,
-    TimingCallback,
     TrainingHealthTracker,
 )
 
@@ -149,8 +149,7 @@ class MyTrainer(FabricTrainer):
         B, L, D = x.shape
         y = batch["data"]["fitness"]
 
-        # pred = model(batch["data"]["embedding"])
-        if cfg.trainer.get("symmetric", False):
+        if cfg.trainer.get("symmetrize", False):
             symm, pred = model.forward_symm_antisymm(x)
             pred = pred.squeeze()
             loss_dict = self.loss_fn(pred, y)
@@ -206,21 +205,22 @@ trainer.fit(train_loader=pair_loader)
 import matplotlib.pyplot as plt
 import toolz
 
-import xai.tool.nn_analysis as nna
+from xai.tool.torch_utils import map_to
 
 c = callbacks[0]._cache
 c = map_to(toolz.valmap(torch.stack, c), device="cpu")
 
 for param, values in toolz.keyfilter(
-    lambda x: x.startswith("grad") and x.endswith("hist"), c
+    lambda x: x.startswith("activations") and x.endswith("hist"), c
 ).items():
     import numpy as np
 
     steps = np.array(c["step"])
     norms = np.array(c[param.replace("hist", "norm")])
     hist_values = np.array(c[param])
-    nna.plot_tensor_hist(hist_values, name=param, norms=norms, steps=steps)
+    nna.plot_tensor_hist(hist_values, name=param, norms=norms)
     plt.show()
+    break
 
 
 # %%
@@ -252,190 +252,52 @@ for param, values in toolz.keyfilter(
     break
 
 # %%
-import torch
+compile = False
+debug = True
+cfg = build_hydra_config(
+    overrides=[
+        "experiment=03_dyab_style_baseline",
+        "task=extrapolate_from_doubles",
+        "model=dyab",
+        f"+debug={debug}",
+        f"+compile={compile}",
+    ]
+)
 
+# ... to edit the config
+with open_dict(cfg):
+    if debug:
+        cfg.loader.train.num_workers = 0
+        cfg.loader.train.prefetch_factor = None
+        cfg.loader.train.persistent_workers = False
+        cfg.train = dict(print_every=1, overfit=False)
+        if clean.is_ipython():
+            cfg.tags += ["notebook"]
+            logger.warning("Running in notebook mode.")
 
-class BasicBlock1D(nn.Module):
-    """Basic residual block for 1D ResNet"""
+logger.info(
+    f"... using config: \n{'-' * 60}\n{OmegaConf.to_yaml(cfg, resolve=True, sort_keys=True)}\n{'-' * 60}"
+)
 
-    expansion = 1
-
-    def __init__(self, in_channels, out_channels, stride=1, downsample=None):
-        super(BasicBlock1D, self).__init__()
-
-        # First convolution
-        self.conv1 = nn.Conv1d(
-            in_channels,
-            out_channels,
-            kernel_size=3,
-            stride=stride,
-            padding=1,
-            bias=False,
-        )
-        self.bn1 = nn.BatchNorm1d(out_channels)
-
-        # Second convolution
-        self.conv2 = nn.Conv1d(
-            out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False
-        )
-        self.bn2 = nn.BatchNorm1d(out_channels)
-
-        self.relu = nn.ReLU(inplace=True)
-        self.downsample = downsample
-
-    def forward(self, x):
-        identity = x
-
-        # First conv block
-        out = self.conv1(x)
-        out = self.bn1(out)
-        out = self.relu(out)
-
-        # Second conv block
-        out = self.conv2(out)
-        out = self.bn2(out)
-
-        # Skip connection
-        if self.downsample is not None:
-            identity = self.downsample(x)
-
-        out += identity
-        out = self.relu(out)
-
-        return out
-
-
-class ResNet1D(nn.Module):
-    """1D ResNet architecture adapted for protein sequence embeddings"""
-
-    def __init__(self, block, layers, input_channels=960, num_classes=1):
-        super(ResNet1D, self).__init__()
-
-        self.in_channels = 64
-
-        # Initial convolution layer
-        self.conv1 = nn.Conv1d(
-            input_channels, 64, kernel_size=7, stride=2, padding=3, bias=False
-        )
-        self.bn1 = nn.BatchNorm1d(64)
-        self.relu = nn.ReLU(inplace=True)
-        self.maxpool = nn.MaxPool1d(kernel_size=3, stride=2, padding=1)
-
-        # Residual layers
-        self.layer1 = self._make_layer(block, 64, layers[0])
-        self.layer2 = self._make_layer(block, 128, layers[1], stride=2)
-        self.layer3 = self._make_layer(block, 256, layers[2], stride=2)
-        self.layer4 = self._make_layer(block, 512, layers[3], stride=2)
-
-        # Global average pooling and final classifier
-        self.avgpool = nn.AdaptiveAvgPool1d(1)
-        self.fc = nn.Linear(512 * block.expansion, num_classes, bias=False)
-
-        # Initialize weights
-        self._initialize_weights()
-
-    def _make_layer(self, block, out_channels, blocks, stride=1):
-        downsample = None
-        if stride != 1 or self.in_channels != out_channels * block.expansion:
-            downsample = nn.Sequential(
-                nn.Conv1d(
-                    self.in_channels,
-                    out_channels * block.expansion,
-                    kernel_size=1,
-                    stride=stride,
-                    bias=False,
-                ),
-                nn.BatchNorm1d(out_channels * block.expansion),
-            )
-
-        layers = []
-        layers.append(block(self.in_channels, out_channels, stride, downsample))
-        self.in_channels = out_channels * block.expansion
-
-        for _ in range(1, blocks):
-            layers.append(block(self.in_channels, out_channels))
-
-        return nn.Sequential(*layers)
-
-    def _initialize_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Conv1d):
-                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
-            elif isinstance(m, nn.BatchNorm1d):
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
-
-    def forward(self, x):
-        # Input shape: (B, L=292, C=960)
-        # Transpose to (B, C=960, L=292) for Conv1d
-        x = x.transpose(1, 2)
-
-        # Initial layers
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = self.relu(x)
-        x = self.maxpool(x)
-
-        # Residual blocks
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
-        x = self.layer4(x)
-
-        # Global average pooling
-        x = self.avgpool(x)
-        x = torch.flatten(x, 1)
-
-        # Final prediction
-        x = self.fc(x)
-
-        return x
-
-
-def resnet18_1d(input_channels=960, num_classes=1):
-    """
-    Create ResNet18 for 1D convolutions
-
-    Args:
-        input_channels (int): Number of input channels (960 for your embeddings)
-        num_classes (int): Number of output classes (1 for regression)
-
-    Returns:
-        ResNet1D model
-    """
-    return ResNet1D(BasicBlock1D, [2, 2, 2, 2], input_channels, num_classes)
-
-
-# Training setup as mentioned in the paper
-from xai.model.modules.mixin import SymmetricAntisymmetricMixin
-
-
-class DyAbModel(nn.Module, SymmetricAntisymmetricMixin):
-    """Complete model for property difference prediction"""
-
-    def __init__(self, input_channels=960):
-        super(DyAbModel, self).__init__()
-        self.resnet = resnet18_1d(input_channels=input_channels, num_classes=1)
-
-    def forward(self, x):
-        # x should be relative embeddings with shape (B, L=292, C=960)
-        return self.resnet(x)
-
+if debug:
+    logger.warning("Running in debug mode.")
 
 callbacks = [
-    TrainingHealthTracker(log_freq=1, keep_cache=True),
-    TimingCallback(log_freq=10),
+    TrainingHealthTracker(log_freq=10, keep_cache=True),
+    TimingCallback(log_freq=50),
+    PrintCallback(log_freq=1),
     ModelSummaryCallback(),
 ]
-loggers = list(hydra.utils.instantiate(cfg.logger).values())
-optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
-scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda x: 1.0)
-model = DyAbModel()
+
+# loggers = list(hydra.utils.instantiate(cfg.logger).values())
+model = hydra.utils.instantiate(cfg.model)
+optimizer = hydra.utils.instantiate(cfg.trainer.optimizer, params=model.parameters())
+scheduler = hydra.utils.instantiate(cfg.trainer.scheduler, optimizer=optimizer)
 trainer = MyTrainer(
     accelerator="mps", callbacks=callbacks, loggers=loggers, clip_grad_max_norm=1.0
 )
 print("... setting up trainer ...")
-trainer.setup(model, optimizer, scheduler)
+trainer.setup(model, optimizer, scheduler, cfg)
 print("... fitting ...")
 trainer.fit(train_loader=pair_loader)
 

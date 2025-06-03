@@ -1,0 +1,22 @@
+# @package _global_
+
+defaults:
+  - /embedder/esmc_300m@embedder
+
+name: dyab_style_baseline
+tags:
+ - "debugging"
+ - "dyab"
+ - "conv1d"
+ - "parametric"
+ - ${now:%Y-%m-%d}
+ - ${git_commit:}
+seed: 1
+
+trainer:
+  symmetrize: true
+  optimizer:
+    _target_: torch.optim.Adam
+    lr: 2e-4
+  scheduler:
+    _target_: xai.model.dyab.ConstantLRScheduler
