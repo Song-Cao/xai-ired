@@ -172,3 +172,4 @@ version.py
 shared
 .project
 .DS_Store
+experiments/
