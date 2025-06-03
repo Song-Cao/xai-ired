@@ -7,6 +7,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 from lightning.fabric.wrappers import _FabricOptimizer
+import toolz
+
+from xai.tool.torch_utils import print_rank_0
 
 
 class BaseCallback(ABC):
@@ -39,7 +42,7 @@ class BaseCallback(ABC):
         pass
 
     def on_train_batch_start(
-        self, *, batch: Any, batch_idx: int, trainer: Any | None = None, **kwargs
+        self, *, batch_idx: int, trainer: Any | None = None, **kwargs
     ):
         pass
 
@@ -118,6 +121,48 @@ class BaseCallback(ABC):
         pass
 
 
+class TimingCallback(BaseCallback):
+    """Fabric callback to print timing metrics."""
+
+    def __init__(self, **kwargs):
+        from xai.tool.torch_utils import Timers
+
+        super().__init__()
+        self.log_freq = kwargs.get("log_freq", 100)
+        self.timers = Timers()
+
+    def on_train_epoch_start(self, **kwargs):
+        self.timers.start("train_loader_iter")
+
+    def on_after_train_loader_iter(self, **kwargs):
+        self.timers.stop("train_loader_iter")
+
+    def on_train_batch_start(self, **kwargs):
+        self.timers.start("train_step", "train_loader_next")
+
+    def on_after_train_loader_next(self, **kwargs):
+        self.timers.start("forward_loss_backward")
+        self.timers.stop("train_loader_next")
+
+    def on_after_train_step(self, **kwargs):
+        self.timers.stop("forward_loss_backward")
+
+    def on_before_optimizer_step(self, **kwargs):
+        self.timers.start("optimizer_step")
+
+    def on_after_optimizer_step(self, **kwargs):
+        self.timers.stop("optimizer_step")
+
+    def on_train_batch_end(self, trainer, **kwargs):
+        self.timers.stop("train_step")
+        if trainer.state.get("global_step", 0) % self.log_freq == 0:
+            timings = self.timers.elapsed(*self.timers.timers.keys(), reset=True)
+            # trainer.fabric.log_dict(timings, step=trainer.state.get("global_step", 0))
+            import pprint
+
+            print_rank_0(pprint.pformat(timings))
+
+
 @dataclass
 class TrackerCache:
     """Cache for tracking gradients, weights, and activations."""
@@ -188,45 +233,6 @@ class TrackerCache:
             if key not in self.cache:
                 self.cache[key] = []
             self.cache[key].extend(values)
-
-
-class TimingCallback(BaseCallback):
-    """Fabric callback to print timing metrics."""
-
-    def __init__(self, **kwargs):
-        from xai.tool.torch_utils import Timers
-
-        super().__init__()
-        self.log_freq = kwargs.get("log_freq", 100)
-        self.timers = Timers()
-
-    def on_train_epoch_start(self, **kwargs):
-        self.timers.start("train_loader_iter")
-
-    def on_after_train_loader_iter(self, **kwargs):
-        self.timers.stop("train_loader_iter")
-
-    def on_train_batch_start(self, **kwargs):
-        self.timers.start("train_step", "train_loader_next")
-
-    def on_after_train_loader_next(self, **kwargs):
-        self.timers.start("forward_loss_backward")
-        self.timers.stop("train_loader_next")
-
-    def on_after_train_step(self, **kwargs):
-        self.timers.stop("forward_loss_backward")
-
-    def on_before_optimizer_step(self, **kwargs):
-        self.timers.start("optimizer_step")
-
-    def on_after_optimizer_step(self, **kwargs):
-        self.timers.stop("optimizer_step")
-
-    def on_train_batch_end(self, trainer, **kwargs):
-        self.timers.stop("train_step")
-        if trainer.state.get("global_step", 0) % self.log_freq == 0:
-            timings = self.timers.elapsed(*self.timers.timers.keys(), reset=True)
-            trainer.fabric.log_dict(timings, step=trainer.state.get("global_step", 0))
 
 
 class TrainingHealthTracker(BaseCallback):
@@ -313,7 +319,12 @@ class TrainingHealthTracker(BaseCallback):
 
             # Log all collected stats at once using trainer's fabric instance
             if not self._temp_cache.is_empty() and hasattr(trainer, "fabric"):
-                trainer.fabric.log_dict(self._temp_cache.cache, step=current_step)
+                trainer.fabric.log_dict(
+                    toolz.valfilter(
+                        lambda x: isinstance(x, (float, int)), self._temp_cache.cache
+                    ),
+                    step=current_step,
+                )
 
             if self.keep_cache:
                 self._cache.update(self._temp_cache)
@@ -417,6 +428,20 @@ class TrainingHealthTracker(BaseCallback):
         del self._temp_cache
         del self._cache
         gc.collect()
+
+
+class ModelSummaryCallback(BaseCallback):
+    """Print a summary of the model at the start of training."""
+
+    def on_fit_start(self, *, model: nn.Module = None, **kwargs):
+        try:
+            import torchinfo
+
+            print_rank_0(torchinfo.summary(model))
+        except ImportError:
+            print_rank_0(
+                f"torchinfo not installed. Please install it to use this callback."
+            )
 
 
 # if __name__ == "__main__":

@@ -25,89 +25,13 @@ from lightning.fabric.wrappers import (
     _FabricDataLoader,
 )
 from lightning_utilities.core.rank_zero import rank_prefixed_message
-from torch import Tensor, nn
+from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 
 from xai.callbacks import BaseCallback
+from xai.tool.torch_utils import compute_grad_norm, get_rank, print_rank_0, RankedLogger
 
-
-def get_rank() -> int:
-    """Get the rank of the current process. Always returns 0 if not distributed."""
-    if torch.distributed.is_initialized():
-        return torch.distributed.get_rank()
-    else:
-        return 0
-
-
-def print_rank_0(*message: Any):
-    if get_rank() == 0:
-        print(*message, flush=True)
-
-
-def compute_grad_norm(model: nn.Module) -> Tensor:
-    """Compute grad norm on the fly for all trainable parameters"""
-    norm_squared = torch.tensor(0.0, device=model.device, dtype=torch.float32)
-
-    for p in model.parameters():
-        if p.grad is not None:
-            norm_squared += p.grad.detach().to(torch.float32).pow(2).sum()
-
-    return norm_squared.sqrt()
-
-
-class RankedLogger(logging.LoggerAdapter):
-    """A multi-GPU-friendly python command line logger.
-
-    Modified from https://github.com/ashleve/lightning-hydra-template/blob/main/src/utils/pylogger.py
-    """
-
-    def __init__(
-        self,
-        name: str = __name__,
-        rank_zero_only: bool = False,
-        extra: Any | None = None,
-    ) -> None:
-        """Initializes a multi-GPU-friendly python command line logger that logs on all processes
-        with their rank prefixed in the log message.
-
-        Args:
-            name: The name of the logger. Default is ``__name__``.
-            rank_zero_only: Whether to force all logs to only occur on the rank zero process. Default is `False`.
-            extra: (Optional) A dict-like object which provides contextual information. See `logging.LoggerAdapter`.
-        """
-        logger = logging.getLogger(name)
-        super().__init__(logger=logger, extra=extra)
-        self.rank_zero_only = rank_zero_only
-
-    def log(
-        self, level: int, msg: str, rank: int | None = None, *args, **kwargs
-    ) -> None:
-        """Delegate a log call to the underlying logger, after prefixing its message with the rank
-        of the process it's being logged from.
-
-        If `'rank'` is provided, then the log will only occur on that rank/process.
-
-        Args:
-            level: The level to log at. Look at `logging.__init__.py` for more information.
-            msg: The message to log.
-            rank: The rank to log at. If None, logs on all ranks.
-            *args: Additional args to pass to the underlying logging function.
-            **kwargs: Any additional keyword args to pass to the underlying logging function.
-        """
-        should_log = self.isEnabledFor(level) and (
-            not self.rank_zero_only or get_rank() == 0
-        )
-        if not should_log:
-            # ... early exit
-            return
-
-        msg, kwargs = self.process(msg, kwargs)
-        current_rank = get_rank()
-        msg = rank_prefixed_message(msg, current_rank)
-        self.logger.log(level, msg, *args, **kwargs)
-
-
-ranked_logger = RankedLogger(__name__, rank_zero_only=True)
+log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
 
 
 def configure_optimizer(
@@ -130,10 +54,10 @@ def configure_optimizer(
     ]
     num_decay_params = sum(p.numel() for p in decay_params)
     num_nodecay_params = sum(p.numel() for p in nodecay_params)
-    ranked_logger.info(
+    log_rank_0.info(
         f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters"
     )
-    ranked_logger.info(
+    log_rank_0.info(
         f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters"
     )
 
@@ -144,7 +68,7 @@ def configure_optimizer(
     optimizer = torch.optim.AdamW(
         optim_groups, lr=learning_rate, betas=betas, **extra_args
     )
-    ranked_logger.info(f"using fused AdamW: {use_fused}")
+    log_rank_0.info(f"using fused AdamW: {use_fused}")
 
     return optimizer
 
@@ -411,7 +335,7 @@ class FabricTrainer(ABC):
         # (If we don't have enough examples to sample, we will log a warning and use the smaller number)
         print_rank_0("... setting up dataloaders")
         if len(train_loader) * self.fabric.world_size < self.n_examples_per_epoch:
-            ranked_logger.warning(
+            log_rank_0.warning(
                 f"Number of examples per epoch ({self.n_examples_per_epoch}) exceeds the number of examples in the loader: "
                 f"({len(train_loader) * self.fabric.world_size}). Using the latter."
             )
@@ -440,7 +364,7 @@ class FabricTrainer(ABC):
             print_rank_0("... prevalidating")
             # Temporarily decrement the current epoch, since we haven't done any training this epoch
             self.state["current_epoch"] -= 1  # (Will be -1 if training from scratch)
-            ranked_logger.info(
+            log_rank_0.info(
                 f"Prevalidating with epoch {self.state['current_epoch']} before training; to avoid this behavior, set `prevalidate=False` in the Trainer config."
             )
             self.validation_loop(
@@ -452,7 +376,7 @@ class FabricTrainer(ABC):
         print_rank_0("... starting training")
         while not self.should_stop:
             # ... train for one epoch
-            ranked_logger.info(
+            log_rank_0.info(
                 f"\n+ Starting epoch {self.state['current_epoch']}/{self.max_epochs - 1}\n"
                 f"+ Total examples per epoch (across all GPU): {self.n_examples_per_epoch}\n"
                 f"+ Examples per GPU (batches per epoch): {self.n_batches_per_epoch}\n"
@@ -465,11 +389,11 @@ class FabricTrainer(ABC):
                 limit_batches=self.limit_train_batches,
             )
 
-            ranked_logger.info(f"Finished epoch {self.state['current_epoch']}!")
+            log_rank_0.info(f"Finished epoch {self.state['current_epoch']}!")
 
             # ... validate, if we're at the validation interval
             if self.should_validate and val_loaders:
-                ranked_logger.info(
+                log_rank_0.info(
                     f"Starting validation for epoch {self.state['current_epoch']}!"
                 )
                 self.validation_loop(
@@ -577,8 +501,8 @@ class FabricTrainer(ABC):
                 else:
                     # ... get grad norm
                     grad_norm = compute_grad_norm(model).item()
-                fabric.log("grad_norm", grad_norm, step=self.state["global_step"])
-                print_rank_0(f"grad_norm: {grad_norm}")
+                # fabric.log("grad_norm", grad_norm, step=self.state["global_step"])
+                print_rank_0(f"loss: {loss.item()} | grad_norm: {grad_norm}")
 
                 # ... step the optimizer
                 # NOTE: This automatically calls `on_after_optimizer_step`, so we do not manually call it here
@@ -634,7 +558,7 @@ class FabricTrainer(ABC):
 
             # ... iterate over all validation loaders
             for val_loader_name, val_loader in val_loaders.items():
-                ranked_logger.info(
+                log_rank_0.info(
                     f"Running validation on dataset: {val_loader_name}, with {len(val_loader)} batches, with world_size={self.fabric.world_size}."
                 )
 
@@ -710,7 +634,7 @@ class FabricTrainer(ABC):
         """
         # No checkpoint directory; skip saving
         if not self.output_dir:
-            ranked_logger.warning(
+            log_rank_0.warning(
                 "No output directory specified; skipping model checkpointing of state dictionary."
             )
             return
@@ -725,7 +649,7 @@ class FabricTrainer(ABC):
 
         # NOTE: Fabric's `save()` will call the `state_dict()` method on the model, optimizer, and scheduler
         self.fabric.save(checkpoint_file, self.state)
-        ranked_logger.info(f"Saved checkpoint to: {checkpoint_file}")
+        log_rank_0.info(f"Saved checkpoint to: {checkpoint_file}")
 
     @property
     def should_validate(self) -> bool:
