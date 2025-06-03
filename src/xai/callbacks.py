@@ -1,5 +1,6 @@
 import functools
 import gc
+import time
 import types
 from abc import ABC
 from collections import defaultdict
@@ -10,7 +11,7 @@ import torch
 import torch.nn as nn
 from lightning.fabric.wrappers import _FabricOptimizer
 
-from xai.tool.torch_utils import print_rank_0
+from xai.tool.torch_utils import get_memory_usage, print_rank_0
 
 
 class BaseCallback(ABC):
@@ -338,6 +339,7 @@ class TrainingHealthTracker(BaseCallback):
                     current_step % self.log_freq == 0
                 ):
                     for stat_name, stat_fn in self.log_activations.items():
+                        output = output.detach()
                         cache["activations/" + name + "/" + stat_name].append(
                             stat_fn(output)
                         )
@@ -379,6 +381,56 @@ class ModelSummaryCallback(BaseCallback):
             print_rank_0(
                 "torchinfo not installed. Please install it to use this callback."
             )
+
+
+class PrintCallback(BaseCallback):
+    """Callback to print training progress at specified intervals."""
+
+    def __init__(self, log_freq: int = 100):
+        super().__init__()
+        self.log_freq = log_freq
+        self.start_time = None
+
+    def on_train_epoch_start(self, **kwargs):
+        """Reset timing at the start of each epoch."""
+        self.start_time = time.time()
+
+    def on_train_batch_end(
+        self,
+        *,
+        trainer: "FabricTrainer",
+        loss: torch.Tensor,
+        grad_norm: float | None,
+        **kwargs,
+    ):
+        """Print training progress at specified intervals."""
+        step = trainer.state.get("global_step", 0)
+        epoch = trainer.state.get("current_epoch", 0)
+
+        # Print on first step or at specified intervals
+        if step == 0 or (step + 1) % self.log_freq == 0:
+            if self.start_time is None:
+                self.start_time = time.time()
+                return
+
+            elapsed = time.time() - self.start_time
+            steps_per_second = self.log_freq / elapsed if elapsed > 0 else 0
+            scheduler = trainer.state.get("scheduler")
+            lr = scheduler.get_last_lr()[0] if scheduler is not None else 0.0
+            device = trainer.fabric.device
+
+            print_rank_0(
+                f"|epoch {epoch:3d} "
+                f"| step {step:6d} "
+                f"| {elapsed * 1000 / self.log_freq:5.1f} ms/step "
+                f"| loss {loss:8.3f} "
+                f"| grad_norm {grad_norm:8.3f} "
+                f"| lr {lr:8.5f} "
+                f"| {steps_per_second:5.2f} steps/s "
+                f"| mem: {get_memory_usage(device):8.3f}GB"
+            )
+
+            self.start_time = time.time()
 
 
 # if __name__ == "__main__":
