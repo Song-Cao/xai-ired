@@ -5,6 +5,15 @@ import traceback
 __all__ = ["clean"]
 
 
+def is_ipython() -> bool:
+    """Check if running in IPython/Jupyter environment."""
+    try:
+        get_ipython()  # type: ignore
+        return True
+    except NameError:
+        return False
+
+
 def clean_ipython_history() -> None:
     """
     Cleans the IPython history by removing old input/output entries.
@@ -12,10 +21,10 @@ def clean_ipython_history() -> None:
     This function is only effective when run within an IPython environment.
     It clears the input history, output history, and resets the prompt counters.
     """
-    if "get_ipython" not in globals():
+    if not is_ipython():
         return
 
-    ipython = get_ipython()
+    ipython = get_ipython()  # type: ignore
     user_namespace = ipython.user_ns
     ipython.displayhook.flush()
     current_prompt_count = ipython.displayhook.prompt_count + 1
