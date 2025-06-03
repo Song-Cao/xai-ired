@@ -1,9 +1,13 @@
 import itertools
+from collections import defaultdict
 
 import numpy as np
 import pandas as pd
 import torch
 from loguru import logger
+
+from xai.embedding.base import EmbedderWithCache
+from xai.tool.torch_utils import device_of
 
 
 class PairSampler:
@@ -88,3 +92,68 @@ class PairDatasetWrapper(torch.utils.data.Dataset):
         if self.transform:
             data = self.transform(data)
         return data
+
+
+def pair_collate(
+    batch: list[tuple[pd.Series, pd.Series]],
+    embedder: EmbedderWithCache,
+    pin_memory: bool = True,
+) -> dict[str, dict]:
+    """
+    Collate function optimized for multiprocessing DataLoader.
+    Creates tensors on CPU with pinned memory for async GPU transfer.
+    """
+    # ... disable pin_memory for MPS
+    pin_memory = False if not torch.cuda.is_available() else pin_memory
+    device = device_of(embedder)
+    data: dict[str, list] = defaultdict(list)
+    meta: dict[str, list] = defaultdict(list)
+
+    # Process batch data
+    for pair in batch:
+        meta["var"].append((pair[0].aa_variant, pair[1].aa_variant))
+        meta["seq"].extend([pair[0].aa_seq, pair[1].aa_seq])
+        meta["idx"].append((pair[0].name, pair[1].name))
+        meta["fitness"].extend([pair[1].fitness_combined, pair[0].fitness_combined])
+        meta["std"].extend([pair[0].std_combined, pair[1].std_combined])
+        data["fitness"].append(
+            float(pair[1].fitness_combined - pair[0].fitness_combined)
+        )
+        data["std"].append(
+            float(np.sqrt(pair[0].std_combined ** 2 + pair[1].std_combined ** 2))
+        )
+
+    # Get embeddings
+    embeddings = embedder.embed(meta["seq"])
+    N, L, C = embeddings.shape
+    embeddings = embeddings.view(N // 2, 2, L, C).diff(dim=1).squeeze(1)
+
+    # Tensors
+    if device.type == "cpu":
+        data_tensors = {
+            "embedding": embeddings.pin_memory() if pin_memory else embeddings,
+            "fitness": torch.tensor(
+                data["fitness"], dtype=torch.float32, pin_memory=pin_memory
+            ),
+            "std": torch.tensor(
+                data["std"], dtype=torch.float32, pin_memory=pin_memory
+            ),
+        }
+    else:
+        data_tensors = {
+            "embedding": embeddings,
+            "fitness": torch.tensor(
+                data["fitness"], dtype=torch.float32, device=device
+            ),
+            "std": torch.tensor(data["std"], dtype=torch.float32, device=device),
+        }
+
+    # Metadata
+    meta_arrays = {
+        "idx": np.asarray(meta["idx"]),
+        "fitness": np.asarray(meta["fitness"]),
+        "std": np.asarray(meta["std"]),
+        "var": np.asarray(meta["var"]),
+    }
+
+    return {"data": data_tensors, "meta": meta_arrays}

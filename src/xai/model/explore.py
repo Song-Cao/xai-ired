@@ -33,6 +33,10 @@ class SimpleTransformerConfig:
     pooling: PoolingStrategy = PoolingStrategy.MEAN
 
 
+def squash(x, eps=1e-4):
+    return torch.sign(x) * torch.log1p(torch.abs(x) / eps)
+
+
 class SimpleTransformer(nn.Module, SummaryMixin, SymmetricAntisymmetricMixin):
     def __init__(
         self,
@@ -72,9 +76,10 @@ class SimpleTransformer(nn.Module, SummaryMixin, SymmetricAntisymmetricMixin):
         self, x: Float[torch.Tensor, "B L C"]
     ) -> Float[torch.Tensor, "B D_OUT"]:
         B, L, C = x.shape
+        x = squash(x) / 8.0
         x = self.in_proj(x)
-        x = self.in_norm(x)
         x = x + self.pos_embed(torch.arange(L, device=x.device))
+        x = self.in_norm(x)
         x = self.trunk(x)
         x = self.pooling(x)
         x = self.out_proj(x)

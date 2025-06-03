@@ -8,7 +8,6 @@ References:
 """
 
 import inspect
-import logging
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -24,12 +23,11 @@ from lightning.fabric.strategies import DDPStrategy, Strategy
 from lightning.fabric.wrappers import (
     _FabricDataLoader,
 )
-from lightning_utilities.core.rank_zero import rank_prefixed_message
 from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 
 from xai.callbacks import BaseCallback
-from xai.tool.torch_utils import compute_grad_norm, get_rank, print_rank_0, RankedLogger
+from xai.tool.torch_utils import RankedLogger, compute_grad_norm, print_rank_0
 
 log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
 

@@ -4,10 +4,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+import toolz
 import torch
 import torch.nn as nn
 from lightning.fabric.wrappers import _FabricOptimizer
-import toolz
 
 from xai.tool.torch_utils import print_rank_0
 
@@ -440,7 +440,7 @@ class ModelSummaryCallback(BaseCallback):
             print_rank_0(torchinfo.summary(model))
         except ImportError:
             print_rank_0(
-                f"torchinfo not installed. Please install it to use this callback."
+                "torchinfo not installed. Please install it to use this callback."
             )
 
 
