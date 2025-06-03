@@ -1,9 +1,10 @@
+import functools
 import gc
+import types
 from abc import ABC
-from dataclasses import dataclass, field
+from collections import defaultdict
 from typing import Any
 
-import numpy as np
 import toolz
 import torch
 import torch.nn as nn
@@ -163,76 +164,16 @@ class TimingCallback(BaseCallback):
             print_rank_0(pprint.pformat(timings))
 
 
-@dataclass
-class TrackerCache:
-    """Cache for tracking gradients, weights, and activations."""
-
-    cache: dict[str, float | list[float]] = field(default_factory=lambda: {})
-
-    def is_empty(self):
-        return len(self.cache) == 0
-
-    def __repr__(self):
-        return f"{self.__class__.__name__}(n_entries={len(self.cache)})"
-
-    def _to_item_or_list(self, value: float | list[float]) -> float | list[float]:
-        if isinstance(value, (float, int, np.number, list)):
-            return value
-        elif isinstance(value, (np.ndarray, torch.Tensor)):
-            if isinstance(value, torch.Tensor):
-                value = value.detach().cpu()
-            if value.size == 1:
-                return value.item()
-            return value.tolist()
-        else:
-            raise ValueError(
-                f"Unsupported type: {type(value)}. Cannot convert to item or list."
-            )
-
-    def _add(self, key: str, value: float | list[float]):
-        value = self._to_item_or_list(value)
-        if key not in self.cache:
-            self.cache[key] = []
-            self.cache[key].append(value)
-            return
-
-        # Validate type and length consistency
-        existing = self.cache[key][0]
-        if not isinstance(value, type(existing)):
-            raise ValueError(
-                f"Type mismatch for {key}: expected {type(existing)}, got {type(value)}"
-            )
-
-        if isinstance(value, list) and len(value) != len(existing):
-            raise ValueError(
-                f"Length mismatch for {key}: expected {len(existing)}, got {len(value)}"
-            )
-
-        self.cache[key].append(value)
-
-    def add_grad(self, name: str, value: float | list[float]):
-        self._add("grads/" + name, value)
-
-    def add_weight(self, name: str, value: float | list[float]):
-        self._add("weights/" + name, value)
-
-    def add_activation(self, name: str, value: float | list[float]):
-        self._add("activations/" + name, value)
-
-    def clear(self):
-        """Reset the cache."""
-        self.cache.clear()
-
-    def update(self, other: "TrackerCache"):
-        """Update the cache with another cache.
-
-        Args:
-            other: Another TrackerCache instance whose values will be appended to this cache.
-        """
-        for key, values in other.cache.items():
-            if key not in self.cache:
-                self.cache[key] = []
-            self.cache[key].extend(values)
+SUMMARY_STATISTICS = types.MappingProxyType(
+    {
+        "mean": torch.mean,
+        "std": torch.std,
+        "norm": torch.norm,
+        "max": torch.amax,
+        "min": torch.amin,
+    }
+)
+"""Summary statistics to log for gradients, weights, and activations."""
 
 
 class TrainingHealthTracker(BaseCallback):
@@ -269,9 +210,12 @@ class TrainingHealthTracker(BaseCallback):
     def __init__(
         self,
         log_freq: int = 100,
-        log_grads: bool = True,
-        log_weights: bool = True,
-        log_activations: bool = True,
+        log_grads: dict[str, callable] = SUMMARY_STATISTICS
+        | {"hist": lambda x: x.detach().abs().histc(bins=40, min=0.0, max=1.0)},
+        log_weights: dict[str, callable] = SUMMARY_STATISTICS
+        | {"hist": lambda x: x.detach().abs().histc(bins=40, min=0.0, max=1.0)},
+        log_activations: dict[str, callable] = SUMMARY_STATISTICS
+        | {"hist": lambda x: x.detach().abs().histc(bins=40, min=0.0, max=10.0)},
         keep_cache: bool = False,
         filter_grads: callable = None,
         filter_weights: callable = None,
@@ -288,8 +232,8 @@ class TrainingHealthTracker(BaseCallback):
         self.filter_activations = filter_activations
 
         self._hooks = []  # Store activation hooks for cleanup
-        self._temp_cache = TrackerCache()
-        self._cache = TrackerCache()
+        self._temp_cache = defaultdict(list)
+        self._cache = defaultdict(list)
 
     def on_fit_start(self, *, model: nn.Module = None, **kwargs):
         """Initialize the callback and register activation hooks."""
@@ -318,16 +262,22 @@ class TrainingHealthTracker(BaseCallback):
                 self._collect_parameter_stats(model, current_step)
 
             # Log all collected stats at once using trainer's fabric instance
-            if not self._temp_cache.is_empty() and hasattr(trainer, "fabric"):
+            if (
+                len(self._temp_cache) > 0
+                and hasattr(trainer, "fabric")
+                and trainer.fabric.loggers
+            ):
                 trainer.fabric.log_dict(
                     toolz.valfilter(
-                        lambda x: isinstance(x, (float, int)), self._temp_cache.cache
+                        lambda x: isinstance(x, (float, int)), self._temp_cache
                     ),
                     step=current_step,
                 )
 
             if self.keep_cache:
-                self._cache.update(self._temp_cache)
+                self._cache["step"].append(torch.tensor(current_step))
+                for key, value in self._temp_cache.items():
+                    self._cache[key].extend(value)
 
     def on_train_batch_end(self, **kwargs):
         """Called at the end of a training batch - clear temporary cache."""
@@ -335,57 +285,50 @@ class TrainingHealthTracker(BaseCallback):
 
     def _collect_parameter_stats(self, model, step: int):
         """Collect gradient and weight statistics in a single parameter iteration."""
-        _C = self._temp_cache  # alias
+        cache = self._temp_cache  # alias
 
         for name, param in model.named_parameters():
             # Gradient stats
-            if self.log_grads and self._should_track_grad(name, param):
-                grad = param.grad
-                _C.add_grad(name + "/mean", grad.mean().item())
-                _C.add_grad(name + "/std", grad.std().item())
-                _C.add_grad(name + "/norm", grad.norm().item())
-                _C.add_grad(name + "/max", grad.max().item())
-                _C.add_grad(name + "/min", grad.min().item())
-                _C.add_grad(
-                    name + "/hist", grad.detach().abs().histc(bins=40, min=0.0, max=1.0)
-                )
-                _C.add_grad(name + "/step", step)
+            if (
+                self.log_grads
+                and param.grad is not None
+                and self._should_track_grad(name)
+            ):
+                grad = param.grad.detach()
+                for stat_name, stat_fn in self.log_grads.items():
+                    cache["grads/" + name + "/" + stat_name].append(stat_fn(grad))
 
             # Weight stats
-            if self.log_weights and self._should_track_weight(name, param):
-                _C.add_weight(name + "/mean", param.data.mean().item())
-                _C.add_weight(name + "/std", param.data.std().item())
-                _C.add_weight(name + "/norm", param.data.norm().item())
-                _C.add_weight(name + "/max", param.data.max().item())
-                _C.add_weight(name + "/min", param.data.min().item())
-                _C.add_weight(
-                    name + "/hist",
-                    param.data.detach().abs().histc(bins=40, min=0.0, max=1.0),
-                )
-                _C.add_weight(name + "/step", step)
+            if self.log_weights and self._should_track_weight(name):
+                for stat_name, stat_fn in self.log_weights.items():
+                    cache["weights/" + name + "/" + stat_name].append(
+                        stat_fn(param.data)
+                    )
 
-    def _should_track_grad(self, name: str, param: torch.Tensor) -> bool:
+    @functools.cache
+    def _should_track_grad(self, name: str) -> bool:
         """Check if we should track gradients for this parameter."""
-        has_grad = param.grad is not None
         if self.filter_grads is None:
-            return has_grad
-        return self.filter_grads(name, param) and has_grad
+            return True
+        return self.filter_grads(name)
 
-    def _should_track_weight(self, name: str, param: torch.Tensor) -> bool:
+    @functools.cache
+    def _should_track_weight(self, name: str) -> bool:
         """Check if we should track weights for this parameter."""
         if self.filter_weights is None:
             return True
-        return self.filter_weights(name, param)
+        return self.filter_weights(name)
 
-    def _should_track_activation(self, name: str, module: nn.Module) -> bool:
+    @functools.cache
+    def _should_track_activation(self, name: str, module_type: type[nn.Module]) -> bool:
         """Check if we should track activations for this module."""
         if self.filter_activations is None:
             return True
-        return self.filter_activations(name, module)
+        return self.filter_activations(name, module_type)
 
     def _register_activation_hooks(self, model):
         """Register forward hooks to accumulate activations."""
-        _C = self._temp_cache  # alias
+        cache = self._temp_cache  # alias
 
         def create_activation_hook(name):
             def hook(module, input, output):
@@ -394,22 +337,16 @@ class TrainingHealthTracker(BaseCallback):
                 if isinstance(output, torch.Tensor) and (
                     current_step % self.log_freq == 0
                 ):
-                    _C.add_activation(name + "/mean", output.mean().item())
-                    _C.add_activation(name + "/std", output.std().item())
-                    _C.add_activation(name + "/norm", output.norm().item())
-                    _C.add_activation(name + "/max", output.max().item())
-                    _C.add_activation(name + "/min", output.min().item())
-                    _C.add_activation(
-                        name + "/hist",
-                        output.detach().abs().histc(bins=40, min=0.0, max=10.0),
-                    )
-                    _C.add_activation(name + "/step", current_step)
+                    for stat_name, stat_fn in self.log_activations.items():
+                        cache["activations/" + name + "/" + stat_name].append(
+                            stat_fn(output)
+                        )
 
             return hook
 
         # Register hooks for filtered modules
         for name, module in model.named_modules():
-            if self._should_track_activation(name, module):
+            if self._should_track_activation(name, type(module)):
                 hook = module.register_forward_hook(create_activation_hook(name))
                 self._hooks.append(hook)
 
