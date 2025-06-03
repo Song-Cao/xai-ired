@@ -1,6 +1,5 @@
 # %% Imports
 import os
-from collections import defaultdict
 
 import hydra
 import lovely_tensors as lt
@@ -11,18 +10,29 @@ import torch.nn as nn
 from loguru import logger
 from omegaconf import OmegaConf, open_dict
 
-from xai.callbacks import TimingCallback, TrainingHealthTracker
+from xai.callbacks import (
+    ModelSummaryCallback,
+    PrintCallback,
+    TimingCallback,
+    TrainingHealthTracker,
+)
 
 # Lightning Fabric imports
 from xai.constants import DATA_PATH, SRIRED_WT_SEQ
-from xai.dataloading.base import PairDatasetWrapper, PairSampler, PandasDataset
+from xai.dataloading.base import (
+    PairDatasetWrapper,
+    PairSampler,
+    PandasDataset,
+    pair_collate,
+)
+from xai.embedding.base import EmbedderWithCache
 from xai.fabric import (
     FabricTrainer,
 )
 from xai.tool import clean, mutation
 from xai.tool.h5 import H5EmbeddingStore
 from xai.tool.hydra_utils import build_hydra_config
-from xai.tool.torch_utils import get_device
+from xai.tool.torch_utils import assert_same_shape, get_device
 
 lt.monkey_patch()
 clean.clean()
@@ -46,6 +56,10 @@ with open_dict(cfg):
         cfg.loader.train.num_workers = 0
         cfg.loader.train.prefetch_factor = None
         cfg.loader.train.persistent_workers = False
+        cfg.train = dict(print_every=1, overfit=False)
+        if clean.is_ipython():
+            cfg.tags += ["notebook"]
+            logger.warning("Running in notebook mode.")
 
 logger.info(
     f"... using config: \n{'-' * 60}\n{OmegaConf.to_yaml(cfg, resolve=True, sort_keys=True)}\n{'-' * 60}"
@@ -53,129 +67,6 @@ logger.info(
 
 if debug:
     logger.warning("Running in debug mode.")
-
-
-def seq_to_variant(seq: str) -> mutation.Variant:
-    return mutation.Variant.from_mutated_seq(seq, wildtype=SRIRED_WT_SEQ)
-
-
-class EmbedderWithCache(nn.Module):
-    def __init__(
-        self,
-        model: nn.Module = None,
-        cache: H5EmbeddingStore = None,
-        device: torch.device = get_device(),
-    ):
-        super().__init__()
-        self.cache = cache
-        self.device = device
-        if model is not None:
-            self.model = model.to(device)
-        else:
-            self.model = None
-
-    def _from_cache(
-        self, seqs: list[str]
-    ) -> tuple[list[int], list[int], list[torch.Tensor]]:
-        cache_hits, cache_misses, cache_values = [], [], []
-        for i, seq in enumerate(seqs):
-            variant = seq_to_variant(seq)  # TODO: Remove this patch
-            if variant in self.cache:
-                cache_hits.append(i)
-                cache_values.append(
-                    torch.as_tensor(
-                        self.cache[variant], dtype=torch.float32, device=self.device
-                    )
-                )
-            else:
-                cache_misses.append(i)
-        return cache_hits, cache_misses, cache_values
-
-    def embed(self, seqs: list[str]) -> torch.Tensor:
-        # ... first check cache
-        cache_hits, cache_misses, cache_values = self._from_cache(seqs)
-
-        # ... embed cache misses
-        computed_values = (
-            self.model.embed([seqs[i] for i in cache_misses]) if cache_misses else []
-        )
-
-        # ... stack cache hits and computed values
-        embeddings = torch.stack(cache_values + computed_values)
-
-        # ... re-order embeddings to original order
-        current_order = torch.tensor(
-            cache_hits + cache_misses, dtype=torch.long, device=self.device
-        )
-        original_order = torch.argsort(current_order)
-        embeddings = embeddings[original_order]
-
-        return embeddings
-
-
-def pair_collate(
-    batch: list[tuple[pd.Series, pd.Series]],
-    embedder: EmbedderWithCache,
-    pin_memory: bool = True,
-) -> dict[str, dict]:
-    """
-    Collate function optimized for multiprocessing DataLoader.
-    Creates tensors on CPU with pinned memory for async GPU transfer.
-    """
-    data: dict[str, list] = defaultdict(list)
-    meta: dict[str, list] = defaultdict(list)
-
-    # Process batch data
-    for pair in batch:
-        meta["var"].append((pair[0].aa_variant, pair[1].aa_variant))
-        meta["seq"].extend([pair[0].aa_seq, pair[1].aa_seq])
-        meta["idx"].append((pair[0].name, pair[1].name))
-        meta["fitness"].extend([pair[1].fitness_combined, pair[0].fitness_combined])
-        meta["std"].extend([pair[0].std_combined, pair[1].std_combined])
-        data["fitness"].append(
-            float(pair[1].fitness_combined - pair[0].fitness_combined)
-        )
-        data["std"].append(
-            float(np.sqrt(pair[0].std_combined ** 2 + pair[1].std_combined ** 2))
-        )
-
-    # Get embeddings
-    embeddings = embedder.embed(meta["seq"])
-    N, L, C = embeddings.shape
-    embeddings = embeddings.view(N // 2, 2, L, C).diff(dim=1).squeeze(1)
-
-    # Tensors
-    if embedder.device.type == "cpu":
-        data_tensors = {
-            "embedding": embeddings.pin_memory() if pin_memory else embeddings,
-            "fitness": torch.tensor(
-                data["fitness"], dtype=torch.float32, pin_memory=pin_memory
-            ),
-            "std": torch.tensor(
-                data["std"], dtype=torch.float32, pin_memory=pin_memory
-            ),
-        }
-    else:
-        data_tensors = {
-            "embedding": embeddings,
-            "fitness": torch.tensor(
-                data["fitness"], dtype=torch.float32, device=embedder.device
-            ),
-            "std": torch.tensor(
-                data["std"], dtype=torch.float32, device=embedder.device
-            ),
-        }
-
-    # Metadata
-    meta_arrays = {
-        "idx": np.asarray(meta["idx"]),
-        "fitness": np.asarray(meta["fitness"]),
-        "std": np.asarray(meta["std"]),
-        "var": np.asarray(meta["var"]),
-    }
-
-    return {"data": data_tensors, "meta": meta_arrays}
-
 
 # %% Set up data
 if cfg.get("embedder"):
@@ -193,7 +84,7 @@ if cfg.get("embedder"):
         model = None
 
     embedder = EmbedderWithCache(
-        model=model, cache=embeddings_cache, device=get_device()
+        model=model, cache=embeddings_cache, device=get_device(["cpu"])
     )
 
 data = pd.read_csv(os.path.join(DATA_PATH, cfg.task.paths.data))
@@ -221,7 +112,7 @@ else:
 
 train_dataset = PandasDataset(train)
 train_pairs_dataset = PairDatasetWrapper(train_dataset)
-pair_sampler = PairSampler(idxs, shuffle=True)
+pair_sampler = PairSampler(idxs, shuffle=True, symmetric=cfg.task.symmetric)
 pair_loader = torch.utils.data.DataLoader(
     train_pairs_dataset,
     batch_size=cfg.loader.train.batch_size,
@@ -233,39 +124,81 @@ pair_loader = torch.utils.data.DataLoader(
 )
 # ... attempt getting a test batch
 test_batch = next(iter(pair_loader))
+x = test_batch["data"]["embedding"]
+x.plt
 
 
 # %% Set up training
 class MyTrainer(FabricTrainer):
     def loss_fn(self, pred, target):
-        return nn.functional.mse_loss(pred, target)
+        assert_same_shape(pred, target)
+        per_sample_loss = nn.functional.mse_loss(pred, target, reduction="none")
+        per_sample_error = torch.abs(pred - target)  # MAE per sample
+        return {
+            "loss_per_sample": per_sample_loss,
+            "loss": per_sample_loss.mean(),
+            "error_per_sample": per_sample_error,
+            "error": per_sample_error.mean(),
+        }
 
     def training_step(self, batch, batch_idx, is_accumulating: bool = False):
         model = self.state["model"]
+        cfg = self.state["cfg"]
 
-        pred = model(batch["data"]["embedding"])
+        x = batch["data"]["embedding"]
+        B, L, D = x.shape
+        y = batch["data"]["fitness"]
 
-        loss = self.loss_fn(pred, batch["data"]["fitness"])
+        # pred = model(batch["data"]["embedding"])
+        if cfg.trainer.get("symmetric", False):
+            symm, pred = model.forward_symm_antisymm(x)
+            pred = pred.squeeze()
+            loss_dict = self.loss_fn(pred, y)
+            loss = loss_dict["loss"]
+            loss += self.loss_fn(symm, torch.zeros_like(symm))["loss"]
+        else:
+            pred = model(x)
+            pred = pred.squeeze()
+            loss_dict = self.loss_fn(pred, y)
+            loss = loss_dict["loss"]
 
         loss.backward()
 
-        return {"loss": loss, "outputs": {"pred": pred}}
+        return {
+            "loss": loss,
+            "outputs": {"pred": pred, "true": y},
+            "loss_dict": loss_dict,
+        }
 
     def validation_step(self, batch, batch_idx):
         pass
 
 
 callbacks = [
-    TrainingHealthTracker(log_freq=1, keep_cache=True),
-    TimingCallback(log_freq=1),
+    TrainingHealthTracker(
+        log_freq=10,
+        keep_cache=True,
+        filter_grads=lambda x: "_forward_module" in x,
+        filter_weights=lambda x: "_forward_module" in x,
+        filter_activations=lambda x, m: ("_forward_module" in x)
+        and (
+            m.__name__ in ("Linear", "TransformerEncoderLayer", "Embedding", "Conv1d")
+        ),
+    ),
+    PrintCallback(log_freq=1),
+    # TimingCallback(log_freq=10),
+    # ModelSummaryCallback(),
 ]
+# loggers = list(hydra.utils.instantiate(cfg.logger).values())
 loggers = []
 model = hydra.utils.instantiate(cfg.model)
 optimizer = hydra.utils.call(cfg.trainer.optimizer, model)
 scheduler = hydra.utils.call(cfg.trainer.scheduler, optimizer)
-trainer = MyTrainer(accelerator="mps", callbacks=callbacks)
+trainer = MyTrainer(
+    accelerator="mps", callbacks=callbacks, loggers=loggers, clip_grad_max_norm=1.0
+)
 print("... setting up trainer ...")
-trainer.setup(model, optimizer, scheduler)
+trainer.setup(model, optimizer, scheduler, cfg)
 print("... fitting ...")
 trainer.fit(train_loader=pair_loader)
 
@@ -273,29 +206,238 @@ trainer.fit(train_loader=pair_loader)
 import matplotlib.pyplot as plt
 import toolz
 
-c = callbacks[0]._cache.cache
+import xai.tool.nn_analysis as nna
+
+c = callbacks[0]._cache
+c = map_to(toolz.valmap(torch.stack, c), device="cpu")
+
 for param, values in toolz.keyfilter(
-    lambda x: x.startswith("grads") and x.endswith("hist"), c
+    lambda x: x.startswith("grad") and x.endswith("hist"), c
 ).items():
-    plt.matshow(np.log1p(values))
-    plt.colorbar()
-    plt.title(param)
+    import numpy as np
+
+    steps = np.array(c["step"])
+    norms = np.array(c[param.replace("hist", "norm")])
+    hist_values = np.array(c[param])
+    nna.plot_tensor_hist(hist_values, name=param, norms=norms, steps=steps)
     plt.show()
+
 
 # %%
-c = callbacks[0]._cache.cache
+import toolz
+
+c = callbacks[0]._cache
+c = map_to(toolz.valmap(torch.stack, c), device="cpu")
+
 i = 0
 for param, values in toolz.keyfilter(
-    lambda x: x.startswith("activations") and x.endswith("norm"), c
+    lambda x: x.startswith("weights") and x.endswith("mean"), c
 ).items():
-    plt.plot(values)
-    plt.gca().ticklabel_format(style="plain", useOffset=False)
-    plt.title(param)
+    steps = np.array(c["step"])
+    mean = np.array(values)
+    std = np.array(c[param.replace("mean", "std")])
+    min_val = np.array(c[param.replace("mean", "min")])
+    max_val = np.array(c[param.replace("mean", "max")])
+    norm = np.array(c[param.replace("mean", "norm")])
+    nna.plot_tensor_stats(
+        steps=steps,
+        mean=mean,
+        std=std,
+        min_val=min_val,
+        max_val=max_val,
+        norm=norm,
+        name=param,
+    )
     plt.show()
-    i += 1
-    if i > 10:
-        break
+    break
 
+# %%
+import torch
+
+
+class BasicBlock1D(nn.Module):
+    """Basic residual block for 1D ResNet"""
+
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1, downsample=None):
+        super(BasicBlock1D, self).__init__()
+
+        # First convolution
+        self.conv1 = nn.Conv1d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+        self.bn1 = nn.BatchNorm1d(out_channels)
+
+        # Second convolution
+        self.conv2 = nn.Conv1d(
+            out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm1d(out_channels)
+
+        self.relu = nn.ReLU(inplace=True)
+        self.downsample = downsample
+
+    def forward(self, x):
+        identity = x
+
+        # First conv block
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        # Second conv block
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        # Skip connection
+        if self.downsample is not None:
+            identity = self.downsample(x)
+
+        out += identity
+        out = self.relu(out)
+
+        return out
+
+
+class ResNet1D(nn.Module):
+    """1D ResNet architecture adapted for protein sequence embeddings"""
+
+    def __init__(self, block, layers, input_channels=960, num_classes=1):
+        super(ResNet1D, self).__init__()
+
+        self.in_channels = 64
+
+        # Initial convolution layer
+        self.conv1 = nn.Conv1d(
+            input_channels, 64, kernel_size=7, stride=2, padding=3, bias=False
+        )
+        self.bn1 = nn.BatchNorm1d(64)
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.MaxPool1d(kernel_size=3, stride=2, padding=1)
+
+        # Residual layers
+        self.layer1 = self._make_layer(block, 64, layers[0])
+        self.layer2 = self._make_layer(block, 128, layers[1], stride=2)
+        self.layer3 = self._make_layer(block, 256, layers[2], stride=2)
+        self.layer4 = self._make_layer(block, 512, layers[3], stride=2)
+
+        # Global average pooling and final classifier
+        self.avgpool = nn.AdaptiveAvgPool1d(1)
+        self.fc = nn.Linear(512 * block.expansion, num_classes, bias=False)
+
+        # Initialize weights
+        self._initialize_weights()
+
+    def _make_layer(self, block, out_channels, blocks, stride=1):
+        downsample = None
+        if stride != 1 or self.in_channels != out_channels * block.expansion:
+            downsample = nn.Sequential(
+                nn.Conv1d(
+                    self.in_channels,
+                    out_channels * block.expansion,
+                    kernel_size=1,
+                    stride=stride,
+                    bias=False,
+                ),
+                nn.BatchNorm1d(out_channels * block.expansion),
+            )
+
+        layers = []
+        layers.append(block(self.in_channels, out_channels, stride, downsample))
+        self.in_channels = out_channels * block.expansion
+
+        for _ in range(1, blocks):
+            layers.append(block(self.in_channels, out_channels))
+
+        return nn.Sequential(*layers)
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv1d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+            elif isinstance(m, nn.BatchNorm1d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        # Input shape: (B, L=292, C=960)
+        # Transpose to (B, C=960, L=292) for Conv1d
+        x = x.transpose(1, 2)
+
+        # Initial layers
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+
+        # Residual blocks
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+
+        # Global average pooling
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+
+        # Final prediction
+        x = self.fc(x)
+
+        return x
+
+
+def resnet18_1d(input_channels=960, num_classes=1):
+    """
+    Create ResNet18 for 1D convolutions
+
+    Args:
+        input_channels (int): Number of input channels (960 for your embeddings)
+        num_classes (int): Number of output classes (1 for regression)
+
+    Returns:
+        ResNet1D model
+    """
+    return ResNet1D(BasicBlock1D, [2, 2, 2, 2], input_channels, num_classes)
+
+
+# Training setup as mentioned in the paper
+from xai.model.modules.mixin import SymmetricAntisymmetricMixin
+
+
+class DyAbModel(nn.Module, SymmetricAntisymmetricMixin):
+    """Complete model for property difference prediction"""
+
+    def __init__(self, input_channels=960):
+        super(DyAbModel, self).__init__()
+        self.resnet = resnet18_1d(input_channels=input_channels, num_classes=1)
+
+    def forward(self, x):
+        # x should be relative embeddings with shape (B, L=292, C=960)
+        return self.resnet(x)
+
+
+callbacks = [
+    TrainingHealthTracker(log_freq=1, keep_cache=True),
+    TimingCallback(log_freq=10),
+    ModelSummaryCallback(),
+]
+loggers = list(hydra.utils.instantiate(cfg.logger).values())
+optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
+scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda x: 1.0)
+model = DyAbModel()
+trainer = MyTrainer(
+    accelerator="mps", callbacks=callbacks, loggers=loggers, clip_grad_max_norm=1.0
+)
+print("... setting up trainer ...")
+trainer.setup(model, optimizer, scheduler)
+print("... fitting ...")
+trainer.fit(train_loader=pair_loader)
 
 # %%
 # Initialize the trainer
