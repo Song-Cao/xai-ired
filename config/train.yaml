@@ -6,13 +6,14 @@
 defaults:
   - task: extrapolate_from_doubles
   - loader: default
-  - logger: wandb
+  - logger: default
   - model: none
   - trainer: default
+  - paths: m1
   # - callbacks: default
   # - paths: default
   # - datasets: ???
-  # - hydra: default
+  - hydra: default
   # - task: extrapolate_from_doubles
   # - model: ???
   # We must keep _self_ before experiment and debug to ensure that the experiment and debug configs can override
@@ -31,6 +32,10 @@ defaults:
 name: ???
 tags: ???
 seed: ???
+version: ${now:%Y-%m-%d_%H-%M}
+
+paths: 
+  output: ${paths.experiments}/${name}/${version}
 
 # NOTE: These values will be overwritten by the experiment config if they are set there. They are just provided as defaults
 #       here.
