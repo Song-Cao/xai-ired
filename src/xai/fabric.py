@@ -23,6 +23,7 @@ from lightning.fabric.strategies import DDPStrategy, Strategy
 from lightning.fabric.wrappers import (
     _FabricDataLoader,
 )
+from omegaconf import DictConfig
 from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 
@@ -274,6 +275,7 @@ class FabricTrainer(ABC):
         model: nn.Module,
         optimizer: torch.optim.Optimizer | None = None,
         scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+        cfg: DictConfig | dict = {},
     ) -> None:
         """Setup the model, optimizer(s), and scheduler(s) with Fabric.
 
@@ -292,6 +294,7 @@ class FabricTrainer(ABC):
                 "model": model,
                 "optimizer": optimizer,
                 "scheduler": scheduler,
+                "cfg": cfg,
             }
         )
 
@@ -482,6 +485,7 @@ class FabricTrainer(ABC):
                 trainer=self,
             )
 
+            grad_norm = None
             if should_optimizer_step:
                 fabric.call(
                     "on_before_optimizer_step",
@@ -499,8 +503,6 @@ class FabricTrainer(ABC):
                 else:
                     # ... get grad norm
                     grad_norm = compute_grad_norm(model).item()
-                # fabric.log("grad_norm", grad_norm, step=self.state["global_step"])
-                print_rank_0(f"loss: {loss.item()} | grad_norm: {grad_norm}")
 
                 # ... step the optimizer
                 # NOTE: This automatically calls `on_after_optimizer_step`, so we do not manually call it here
@@ -521,6 +523,7 @@ class FabricTrainer(ABC):
                 "on_train_batch_end",
                 outputs=outputs,
                 loss=loss,
+                grad_norm=grad_norm,
                 batch=batch,
                 batch_idx=batch_idx,
                 trainer=self,
@@ -632,9 +635,11 @@ class FabricTrainer(ABC):
         """
         # No checkpoint directory; skip saving
         if not self.output_dir:
-            log_rank_0.warning(
-                "No output directory specified; skipping model checkpointing of state dictionary."
-            )
+            if not hasattr(self, "_warned_no_output_dir"):
+                log_rank_0.warning(
+                    "No output directory specified; skipping model checkpointing of state dictionary."
+                )
+                self._warned_no_output_dir = True
             return
 
         # (Provide a hook to modify the state before saving)
