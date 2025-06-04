@@ -65,6 +65,20 @@ class PairSampler:
                 yield p
 
 
+class DeterministicPairSampler:
+    def __init__(self, idxs: np.ndarray, **kwargs):
+        assert idxs.ndim == 2 and idxs.shape[1] == 2
+        self.idxs = idxs
+        self.kwargs = kwargs
+
+    def __len__(self):
+        return len(self.idxs)
+
+    def __iter__(self):
+        for pair in self.idxs:
+            yield tuple(pair)
+
+
 class PandasDataset(torch.utils.data.Dataset):
     def __init__(self, df: pd.DataFrame, transform=None):
         self.df = df

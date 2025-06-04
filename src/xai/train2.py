@@ -14,12 +14,14 @@ import xai.tool.nn_analysis as nna
 from xai.callbacks import (
     ModelSummaryCallback,
     PrintCallback,
+    TimingCallback,
     TrainingHealthTracker,
 )
 
 # Lightning Fabric imports
 from xai.constants import DATA_PATH, SRIRED_WT_SEQ
 from xai.dataloading.base import (
+    DeterministicPairSampler,
     PairDatasetWrapper,
     PairSampler,
     PandasDataset,
@@ -39,7 +41,7 @@ clean.clean()
 
 # %% Settings
 compile = False
-debug = True
+debug = False
 cfg = build_hydra_config(
     overrides=[
         "experiment=02_transformer",
@@ -111,8 +113,18 @@ else:
     idxs = train.index.values
 
 train_dataset = PandasDataset(train)
+val_dataset = PandasDataset(data)
 train_pairs_dataset = PairDatasetWrapper(train_dataset)
+val_pairs_dataset = PairDatasetWrapper(val_dataset)
+
+
 pair_sampler = PairSampler(idxs, shuffle=True, symmetric=cfg.task.symmetric)
+_WT_IDX = train.query("aa_variant == 'WT'").index[0]
+_T241A_IDX = train.query("aa_variant == 'T241A'").index[0]
+val_sampler = DeterministicPairSampler(
+    np.array([[si, i] for i in val.index.values for si in [_WT_IDX, _T241A_IDX]])
+)
+
 pair_loader = torch.utils.data.DataLoader(
     train_pairs_dataset,
     batch_size=cfg.loader.train.batch_size,
@@ -121,6 +133,13 @@ pair_loader = torch.utils.data.DataLoader(
     collate_fn=lambda x: pair_collate(x, embedder),
     prefetch_factor=cfg.loader.train.prefetch_factor,
     persistent_workers=cfg.loader.train.persistent_workers,
+)
+val_loader = torch.utils.data.DataLoader(
+    val_pairs_dataset,
+    batch_size=cfg.loader.train.batch_size,
+    sampler=val_sampler,
+    num_workers=cfg.loader.train.num_workers,
+    collate_fn=lambda x: pair_collate(x, embedder),
 )
 # ... attempt getting a test batch
 test_batch = next(iter(pair_loader))
@@ -154,7 +173,8 @@ class MyTrainer(FabricTrainer):
             pred = pred.squeeze()
             loss_dict = self.loss_fn(pred, y)
             loss = loss_dict["loss"]
-            loss += self.loss_fn(symm, torch.zeros_like(symm))["loss"]
+            loss_dict["loss_symm"] = self.loss_fn(symm, torch.zeros_like(symm))["loss"]
+            loss += loss_dict["loss_symm"]
         else:
             pred = model(x)
             pred = pred.squeeze()
@@ -170,13 +190,36 @@ class MyTrainer(FabricTrainer):
         }
 
     def validation_step(self, batch, batch_idx):
-        pass
+        model = self.state["model"]
+        cfg = self.state["cfg"]
+
+        x = batch["data"]["embedding"]
+        B, L, D = x.shape
+        y = batch["data"]["fitness"]
+
+        if cfg.trainer.get("symmetrize", False):
+            symm, pred = model.forward_symm_antisymm(x)
+            pred = pred.squeeze()
+            loss_dict = self.loss_fn(pred, y)
+            loss = loss_dict["loss"]
+            loss_dict["loss_symm"] = self.loss_fn(symm, torch.zeros_like(symm))["loss"]
+            loss += loss_dict["loss_symm"]
+        else:
+            pred = model(x)
+            pred = pred.squeeze()
+            loss_dict = self.loss_fn(pred, y)
+            loss = loss_dict["loss"]
+        return {
+            "loss": loss,
+            "outputs": {"pred": pred, "true": y},
+            "loss_dict": loss_dict,
+        }
 
 
 callbacks = [
     TrainingHealthTracker(
-        log_freq=10,
-        keep_cache=True,
+        log_freq=100,
+        keep_cache=False,
         filter_grads=lambda x: "_forward_module" in x,
         filter_weights=lambda x: "_forward_module" in x,
         filter_activations=lambda x, m: ("_forward_module" in x)
@@ -185,16 +228,24 @@ callbacks = [
         ),
     ),
     PrintCallback(log_freq=1),
-    # TimingCallback(log_freq=10),
-    # ModelSummaryCallback(),
+    TimingCallback(log_freq=100),
+    ModelSummaryCallback(),
 ]
-# loggers = list(hydra.utils.instantiate(cfg.logger).values())
-loggers = []
+loggers = list(hydra.utils.instantiate(cfg.logger).values())
+# loggers = []
 model = hydra.utils.instantiate(cfg.model)
 optimizer = hydra.utils.call(cfg.trainer.optimizer, model)
 scheduler = hydra.utils.call(cfg.trainer.scheduler, optimizer)
 trainer = MyTrainer(
-    accelerator="mps", callbacks=callbacks, loggers=loggers, clip_grad_max_norm=1.0
+    accelerator="mps",
+    callbacks=callbacks,
+    loggers=loggers,
+    clip_grad_max_norm=1.0,
+    prevalidate=True,
+    checkpoint_every_n_epochs=10,
+    validate_every_n_epochs=1,
+    output_dir=cfg.paths.output,
+    max_epochs=1000,
 )
 print("... setting up trainer ...")
 trainer.setup(model, optimizer, scheduler, cfg)
@@ -208,19 +259,19 @@ import toolz
 from xai.tool.torch_utils import map_to
 
 c = callbacks[0]._cache
-c = map_to(toolz.valmap(torch.stack, c), device="cpu")
+c = map_to(toolz.valmap(lambda x: np.stack(x), c), device="cpu")
 
 for param, values in toolz.keyfilter(
-    lambda x: x.startswith("activations") and x.endswith("hist"), c
+    lambda x: x.startswith("weights") and x.endswith("hist"), c
 ).items():
     import numpy as np
 
     steps = np.array(c["step"])
-    norms = np.array(c[param.replace("hist", "norm")])
+    # norms = np.array(c[param.replace("hist", "norm")])
+    norms = None
     hist_values = np.array(c[param])
     nna.plot_tensor_hist(hist_values, name=param, norms=norms)
     plt.show()
-    break
 
 
 # %%

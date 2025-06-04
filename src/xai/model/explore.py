@@ -76,7 +76,8 @@ class SimpleTransformer(nn.Module, SummaryMixin, SymmetricAntisymmetricMixin):
         self, x: Float[torch.Tensor, "B L C"]
     ) -> Float[torch.Tensor, "B D_OUT"]:
         B, L, C = x.shape
-        x = squash(x) / 8.0
+        # x = squash(x, eps=1e-2)
+        x = squash(x, eps=1e-4)
         x = self.in_proj(x)
         x = x + self.pos_embed(torch.arange(L, device=x.device))
         x = self.in_norm(x)
