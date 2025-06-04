@@ -6,6 +6,7 @@ from abc import ABC
 from collections import defaultdict
 from typing import Any
 
+import numpy as np
 import toolz
 import torch
 import torch.nn as nn
@@ -233,13 +234,15 @@ class TrainingHealthTracker(BaseCallback):
         self.filter_activations = filter_activations
 
         self._hooks = []  # Store activation hooks for cleanup
-        self._temp_cache = defaultdict(list)
+        self._temp_cache = {}
         self._cache = defaultdict(list)
 
-    def on_fit_start(self, *, model: nn.Module = None, **kwargs):
+    def on_fit_start(
+        self, *, model: nn.Module = None, trainer: Any | None = None, **kwargs
+    ):
         """Initialize the callback and register activation hooks."""
         if self.log_activations:
-            self._register_activation_hooks(model)
+            self._register_activation_hooks(model, trainer)
 
     def on_train_batch_start(self, *, trainer: Any | None = None, **kwargs):
         """Called at the start of a training batch - track current step."""
@@ -269,16 +272,14 @@ class TrainingHealthTracker(BaseCallback):
                 and trainer.fabric.loggers
             ):
                 trainer.fabric.log_dict(
-                    toolz.valfilter(
-                        lambda x: isinstance(x, (float, int)), self._temp_cache
-                    ),
+                    toolz.valfilter(lambda x: x.ndim == 0, self._temp_cache),
                     step=current_step,
                 )
 
             if self.keep_cache:
                 self._cache["step"].append(torch.tensor(current_step))
                 for key, value in self._temp_cache.items():
-                    self._cache[key].extend(value)
+                    self._cache[key].append(value)
 
     def on_train_batch_end(self, **kwargs):
         """Called at the end of a training batch - clear temporary cache."""
@@ -297,14 +298,12 @@ class TrainingHealthTracker(BaseCallback):
             ):
                 grad = param.grad.detach()
                 for stat_name, stat_fn in self.log_grads.items():
-                    cache["grads/" + name + "/" + stat_name].append(stat_fn(grad))
+                    cache["grads/" + name + "/" + stat_name] = stat_fn(grad)
 
             # Weight stats
             if self.log_weights and self._should_track_weight(name):
                 for stat_name, stat_fn in self.log_weights.items():
-                    cache["weights/" + name + "/" + stat_name].append(
-                        stat_fn(param.data)
-                    )
+                    cache["weights/" + name + "/" + stat_name] = stat_fn(param.data)
 
     @functools.cache
     def _should_track_grad(self, name: str) -> bool:
@@ -327,7 +326,7 @@ class TrainingHealthTracker(BaseCallback):
             return True
         return self.filter_activations(name, module_type)
 
-    def _register_activation_hooks(self, model):
+    def _register_activation_hooks(self, model, trainer):
         """Register forward hooks to accumulate activations."""
         cache = self._temp_cache  # alias
 
@@ -338,11 +337,67 @@ class TrainingHealthTracker(BaseCallback):
                 if isinstance(output, torch.Tensor) and (
                     current_step % self.log_freq == 0
                 ):
+                    output = output.detach()
                     for stat_name, stat_fn in self.log_activations.items():
-                        output = output.detach()
-                        cache["activations/" + name + "/" + stat_name].append(
-                            stat_fn(output)
-                        )
+                        cache["activations/" + name + "/" + stat_name] = stat_fn(output)
+
+                    _stats = None
+                    for logger in trainer.fabric.loggers:
+                        if logger.__class__.__name__ == "TensorBoardLogger":
+                            if _stats is None:
+                                _stats = np.histogram(
+                                    output.detach().cpu(), bins=40, range=(0, 10)
+                                )
+                            counts, limits = _stats
+                            cum_counts = np.cumsum(np.greater(counts, 0))
+                            start, end = np.searchsorted(
+                                cum_counts, [0, cum_counts[-1] - 1], side="right"
+                            )
+                            start = int(start)
+                            end = int(end) + 1
+                            del cum_counts
+
+                            # TensorBoard only includes the right bin limits. To still have the leftmost limit
+                            # included, we include an empty bin left.
+                            # If start == 0, we need to add an empty one left, otherwise we can just include the bin left to the
+                            # first nonzero-count bin:
+                            counts = (
+                                counts[start - 1 : end]
+                                if start > 0
+                                else np.concatenate([[0], counts[:end]])
+                            )
+                            limits = limits[start : end + 1]
+                            logger.experiment.add_histogram_raw(
+                                "activations/" + name + "/hist",
+                                min=output.amin().item(),
+                                max=output.amax().item(),
+                                num=output.numel(),
+                                sum=output.sum().item(),
+                                sum_squares=output.pow(2).sum().item(),
+                                bucket_limits=limits.tolist(),
+                                bucket_counts=counts.tolist(),
+                                global_step=current_step,
+                                walltime=None,
+                            )
+                            del counts, limits
+                        elif logger.__class__.__name__ == "WandbLogger":
+                            import wandb
+
+                            if _stats is None:
+                                _stats = np.histogram(
+                                    output.detach().cpu(), bins=40, range=(0, 10)
+                                )
+                            counts, bin_edges = _stats
+                            logger.experiment.log(
+                                {
+                                    "activations/" + name + "/hist": wandb.Histogram(
+                                        np_histogram=(counts, bin_edges)
+                                    )
+                                },
+                                step=current_step,
+                            )
+                            del counts, bin_edges
+                    del _stats
 
             return hook
 

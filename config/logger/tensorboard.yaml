@@ -2,7 +2,6 @@ tensorboard:
   _target_: lightning.fabric.loggers.tensorboard.TensorBoardLogger
   root_dir: ${paths.output}
   name: "tensorboard"
-  log_graph: false
   default_hp_metric: false
   prefix: ""
   sub_dir: null
