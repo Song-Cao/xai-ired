@@ -132,6 +132,7 @@ class TimingCallback(BaseCallback):
         super().__init__()
         self.log_freq = kwargs.get("log_freq", 100)
         self.timers = Timers()
+        self.n_steps_since_last_log = 0
 
     def on_train_epoch_start(self, **kwargs):
         self.timers.start("train_loader_iter")
@@ -157,20 +158,37 @@ class TimingCallback(BaseCallback):
 
     def on_train_batch_end(self, trainer, **kwargs):
         self.timers.stop("train_step")
-        if trainer.state.get("global_step", 0) % self.log_freq == 0:
+        step = trainer.state.get("global_step", 0)
+        self.n_steps_since_last_log += 1
+        if step % self.log_freq == 0:
             timings = self.timers.elapsed(*self.timers.timers.keys(), reset=True)
-            trainer.fabric.log_dict(timings, step=trainer.state.get("global_step", 0))
-            # Create a box around the timings
+            timings = {
+                f"timings/{k}": v / self.n_steps_since_last_log
+                for k, v in timings.items()
+            }
+
+            # Log timings
+            trainer.fabric.log_dict(timings, step=step)
+
+            # Print timings
             box_width = (
                 max(len(str(k)) + len(f"{v:.3f}") + 4 for k, v in timings.items()) + 4
             )
             border = "+" + "-" * box_width + "+"
 
             print_rank_0(border)
-            for k, v in timings.items():
-                padding = box_width - len(str(k)) - len(f"{v:.3f}") - 4
-                print_rank_0(f"| {k}: {v:.3f}" + " " * padding + " |")
+            header = f"Timing stats (over {self.n_steps_since_last_log} steps)"
+            padding = box_width - len(header) - 4
+            print_rank_0(f"| {header:<{padding}} ")
             print_rank_0(border)
+            for k, v in timings.items():
+                row = f"{k}: {v:.3f}"
+                padding = box_width - len(row) - 4
+                print_rank_0(f"| {row:<{padding}} ")
+            print_rank_0(border)
+
+            # Reset step counter
+            self.n_steps_since_last_log = 0
 
 
 SUMMARY_STATISTICS = types.MappingProxyType(
@@ -265,10 +283,6 @@ class TrainingHealthTracker(BaseCallback):
 
         if self.log_activations:
             self._register_activation_hooks(model, trainer)
-
-    def on_train_batch_start(self, *, trainer: Any | None = None, **kwargs):
-        """Called at the start of a training batch - track current step."""
-        self._current_step = trainer.state.get("global_step", 0)
 
     def on_before_optimizer_step(self, trainer: Any | None = None, **kwargs):
         """Log gradients, weights, and activations before optimizer step."""
@@ -403,6 +417,16 @@ class TrainingHealthTracker(BaseCallback):
                 hook = module.register_forward_hook(create_activation_hook(name))
                 self._hooks.append(hook)
 
+    def on_validation_epoch_start(self, *, trainer: Any, **kwargs):
+        # Temporarily remove any hooks
+        for hook in self._hooks:
+            hook.remove()
+        self._hooks = []
+
+    def on_validation_epoch_end(self, *, trainer: Any, **kwargs):
+        # Re-register hooks for activation tracking
+        self._register_activation_hooks(trainer.state["model"], trainer)
+
     def _log_histograms(self, trainer, name, output, counts, bin_edges, step):
         for logger in trainer.fabric.loggers:
             if logger.__class__.__name__ == "TensorBoardLogger":
@@ -465,16 +489,6 @@ class TrainingHealthTracker(BaseCallback):
             step=current_step,
         )
 
-    # for logger in trainer.fabric.loggers:
-    #                     if logger.__class__.__name__ == "TensorBoardLogger":
-    #                         if _stats is None:
-    #                             _stats = np.histogram(
-    #                                 output.detach().cpu(), bins=40, range=(0, 10)
-    #                             )
-    #                         counts, bin_edges = _stats
-
-    # elif logger.__class__.__name__ == "WandbLogger":
-
     def on_fit_end(self, **kwargs):
         """Clean up activation hooks at the end of training."""
         self._remove_activation_hooks()
@@ -509,7 +523,7 @@ class ModelSummaryCallback(BaseCallback):
 class PrintCallback(BaseCallback):
     """Callback to print training progress at specified intervals."""
 
-    def __init__(self, log_freq: int = 100):
+    def __init__(self, log_freq: int = 1):
         super().__init__()
         self.log_freq = log_freq
         self.start_time = None
@@ -556,41 +570,107 @@ class PrintCallback(BaseCallback):
             self.start_time = time.time()
 
 
-# if __name__ == "__main__":
-#     import torch
-#     import torch.nn as nn
-#     import numpy as np
-#     callback = TrainingHealthTracker(
-#         log_freq=1, log_grads=True, log_weights=True, log_activations=True, keep_cache=True
-#     )
-#     # Create a simple model
-#     model = nn.Sequential(
-#         nn.Linear(100, 100),
-#         nn.ReLU(),
-#         nn.LayerNorm(100),
-#         nn.Linear(100, 100),
-#         nn.ReLU(),
-#         nn.LayerNorm(100),
-#         nn.Linear(100, 100),
-#         nn.ReLU(),
-#         nn.LayerNorm(100),
-#         nn.Linear(100, 1),
-#     )
-#     callback._register_activation_hooks(model)
-#     loss_fn = nn.MSELoss()
-#     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-#     for i in range(10):
-#         print(i)
-#         callback.on_train_batch_start(trainer=None, batch=None, batch_idx=i)
-#         loss = loss_fn(model(torch.randn(100)), torch.randn(1))
-#         loss.backward()
-#         callback.on_before_optimizer_step(model, i)
-#         optimizer.step()
-#         optimizer.zero_grad()
-#         callback.on_train_batch_end(model, i)
+class LossLoggingCallback(BaseCallback):
+    """Callback to log training and validation losses.
 
-#     # callback._short_term_cache.cache
-#     callback._cache.cache
+    Accumulates losses across batches and logs epoch-level aggregated metrics.
+    Only logs scalar values - skips per-sample losses or computes additional
+    statistics from them if needed.
+    """
 
-#     # import matplotlib.pyplot as plt
-#     # plt.matshow(np.array(callback._cache.cache["activations/0/hist"]))
+    def __init__(self, log_per_sample_stats: bool = False):
+        """
+        Args:
+            log_per_sample_stats: If True, compute and log additional statistics
+                from per-sample losses (std, min, max). Defaults to False.
+        """
+        super().__init__()
+        self.log_per_sample_stats = log_per_sample_stats
+        self.accumulate = defaultdict(list)
+
+    def _is_scalar_loggable(self, value) -> bool:
+        """Check if a value can be logged as a scalar."""
+        if isinstance(value, torch.Tensor):
+            return value.numel() == 1  # Only single-element tensors
+        return isinstance(value, (int, float))
+
+    def _extract_loggable_components(self, loss_dict: dict, prefix: str = "") -> dict:
+        """Extract only scalar components from loss_dict."""
+        loggable = {}
+
+        for key, value in loss_dict.items():
+            if self._is_scalar_loggable(value):
+                # Direct scalar logging
+                if isinstance(value, torch.Tensor):
+                    loggable[prefix + key] = value.detach().cpu()
+                else:
+                    loggable[prefix + key] = value
+
+            elif (
+                self.log_per_sample_stats
+                and isinstance(value, torch.Tensor)
+                and value.numel() > 1
+            ):
+                # Compute statistics from per-sample losses
+                if "per_sample" in key:
+                    value_cpu = value.detach().cpu()
+                    loggable[f"{prefix}{key}_std"] = value_cpu.std()
+                    loggable[f"{prefix}{key}_min"] = value_cpu.min()
+                    loggable[f"{prefix}{key}_max"] = value_cpu.max()
+
+        return loggable
+
+    def on_batch_end(self, name: str, outputs, loss, trainer):
+        """Collect training loss from each batch."""
+        step = trainer.state.get("global_step", 0)
+        loss_dict = outputs.get("loss_dict", {})
+        loss_dict["loss"] = loss
+        loggable_components = self._extract_loggable_components(
+            loss_dict, prefix=name + "/"
+        )
+        trainer.fabric.log_dict(
+            loggable_components,
+            step=step,
+        )
+        self.accumulate[f"{name}/loss"].append(loss)
+
+    def on_epoch_end(self, name: str, trainer):
+        step = trainer.state.get("global_step", 0)
+        losses = self.accumulate.pop(name, [])
+        if len(losses) == 0:
+            print_rank_0(f"WARNING: No losses accumulated for {name}")
+            return
+
+        # Log main loss
+        split_name = name.split("/")
+        split_name[0] = split_name[0] + "-epoch"
+        name = "/".join(split_name)
+        mean_loss = torch.stack(losses).mean().item()
+        trainer.fabric.log_dict({name: mean_loss}, step=step)
+
+        # Print summary
+        loss_summary = f"Epoch {trainer.state['current_epoch']}: {name}={mean_loss:.6f} across {len(losses)} batches."
+        print_rank_0(loss_summary)
+
+    def on_train_batch_end(self, *, outputs, trainer, **kwargs):
+        """Collect training loss from each batch."""
+        loss = outputs["loss"]
+        self.on_batch_end("train", outputs, loss, trainer)
+
+    def on_train_epoch_end(self, *, trainer=None, **kwargs):
+        """Log aggregated training losses at end of epoch."""
+        names = list(self.accumulate.keys())
+        for name in names:
+            if name.startswith("train"):
+                self.on_epoch_end(name, trainer)
+
+    def on_validation_batch_end(self, *, outputs, dataset_name, trainer=None, **kwargs):
+        loss = outputs["loss"]
+        self.on_batch_end("val/" + dataset_name, outputs, loss, trainer)
+
+    def on_validation_epoch_end(self, *, trainer=None, **kwargs):
+        """Log aggregated validation losses at end of validation epoch."""
+        names = list(self.accumulate.keys())
+        for name in names:
+            if name.startswith("val"):
+                self.on_epoch_end(name, trainer)

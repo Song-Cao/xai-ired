@@ -2,6 +2,7 @@
 
 defaults:
   - /embedder/esmc_300m@embedder
+  - override /model: dyab
 
 name: dyab_style_baseline
 tags:
@@ -15,6 +16,7 @@ seed: 1
 
 trainer:
   symmetrize: true
+  symmetrize_weight: 1.0
   optimizer:
     _target_: torch.optim.Adam
     lr: 2e-4

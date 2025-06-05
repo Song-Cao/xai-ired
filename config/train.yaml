@@ -7,7 +7,6 @@ defaults:
   - task: extrapolate_from_doubles
   - loader: default
   - logger: default
-  - model: ???
   - trainer: default
   - paths: m1
   # - callbacks: default
@@ -15,7 +14,7 @@ defaults:
   # - datasets: ???
   - hydra: default
   # - task: extrapolate_from_doubles
-  # - model: ???
+  - model: ???
   # We must keep _self_ before experiment and debug to ensure that the experiment and debug configs can override
   - _self_
 
@@ -24,7 +23,7 @@ defaults:
   - experiment: ???
 
   # debug configs to add onto any experiment for quickly testing or debugging code
-  - debug: null
+  # - debug: null
 
 
 # DO NOT set these here. Set them in the relevant experiment config file.
@@ -45,3 +44,4 @@ stage_name: "train"
 # Provide checkpoint path to resume training from a checkpoint
 # NOTE: If using W&B, must also set the `id` and `resume` fields in the `logger/wandb` config
 ckpt_path: null
+debug: false

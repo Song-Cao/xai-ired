@@ -35,9 +35,10 @@ log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
 
 def configure_optimizer(
     model: nn.Module,
+    *,
+    lr: float,
     weight_decay: float,
-    learning_rate: float,
-    betas: tuple[float, float],
+    betas: tuple[float, float] = (0.9, 0.95),
 ):
     """Set up AdamW optimizer for model"""
     # start with all of the candidate parameters
@@ -64,9 +65,7 @@ def configure_optimizer(
     fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
     use_fused = fused_available and torch.cuda.is_available()
     extra_args = dict(fused=True) if use_fused else dict()
-    optimizer = torch.optim.AdamW(
-        optim_groups, lr=learning_rate, betas=betas, **extra_args
-    )
+    optimizer = torch.optim.AdamW(optim_groups, lr=lr, betas=betas, **extra_args)
     log_rank_0.info(f"using fused AdamW: {use_fused}")
 
     return optimizer
@@ -122,16 +121,6 @@ class LinearWarmupCosineDecayLRScheduler(LRScheduler):
 class CheckpointConfig:
     path: Path
     reset_optimizer: bool = False
-
-
-# @dataclass
-# class TrainerState:
-#     model: _FabricModule | None
-#     optimizer: _FabricOptimizer | None
-#     scheduler: SchedulerConfig | None
-#     global_step: int = 0
-#     current_epoch: int = 0
-#     cfg: DictConfig = OmegaConf.create({})
 
 
 class FabricTrainer(ABC):
@@ -467,19 +456,16 @@ class FabricTrainer(ABC):
 
             # Optimizer should step if we've accumulated the desired number of gradients
             should_optimizer_step = (batch_idx + 1) % self.grad_accum_steps == 0
-
             train_step_output = self.training_step(
                 batch=batch,
                 batch_idx=batch_idx,
                 is_accumulating=not should_optimizer_step,
             )
-            loss = train_step_output.get("loss")
-            outputs = train_step_output.get("outputs")
+            loss = train_step_output["loss"]
 
             fabric.call(
                 "on_after_train_step",
-                outputs=outputs,
-                loss=loss,
+                outputs=train_step_output,
                 batch=batch,
                 batch_idx=batch_idx,
                 trainer=self,
@@ -518,17 +504,15 @@ class FabricTrainer(ABC):
                 # ... step the LR scheduler
                 if scheduler:
                     scheduler.step()
-
             fabric.call(
                 "on_train_batch_end",
-                outputs=outputs,
+                outputs=train_step_output,
                 loss=loss,
                 grad_norm=grad_norm,
                 batch=batch,
                 batch_idx=batch_idx,
                 trainer=self,
             )
-
             # ... increment the global step, if optimizer stepped
             # NOTE: Each node maintains its own global step
             self.state["global_step"] += int(should_optimizer_step)

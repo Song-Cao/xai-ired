@@ -61,7 +61,7 @@ OmegaConf.register_new_resolver("git_commit", git_commit_resolver)
 # ... to edit the config
 def auto_adjust_config(cfg, debug: bool = False):
     with open_dict(cfg):
-        if debug:
+        if cfg.get("debug", debug):
             logger.warning("Running in debug mode.")
             for loader in cfg.loader.values():
                 loader.num_workers = 0
