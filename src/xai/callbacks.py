@@ -281,19 +281,28 @@ class TrainingHealthTracker(BaseCallback):
                 "Otherwise the data will be computed but not logged."
             )
 
-        if self.log_activations:
-            self._register_activation_hooks(model, trainer)
+    def on_train_batch_start(self, *, trainer, **kwargs):
+        step = trainer.state["global_step"]
+        model = trainer.state["model"]
+        if (self.log_activations or "activations" in self.log_histograms) and (
+            step % self.log_freq == 0
+        ):
+            self._register_activation_hooks(model, trainer, step)
 
     def on_before_optimizer_step(self, trainer: Any | None = None, **kwargs):
         """Log gradients, weights, and activations before optimizer step."""
-        current_step = trainer.state.get("global_step", 0)
+        step = trainer.state.get("global_step", 0)
 
-        if current_step % self.log_freq == 0:
+        if step % self.log_freq == 0:
             model = trainer.state["model"]
 
             # Collect weight & gradient stats
-            if self.log_grads or self.log_weights:
-                self._collect_parameter_stats(trainer, model, current_step)
+            _should_log_some_grads = self.log_grads or ("grads" in self.log_histograms)
+            _should_log_some_weights = self.log_weights or (
+                "weights" in self.log_histograms
+            )
+            if _should_log_some_grads or _should_log_some_weights:
+                self._collect_parameter_stats(trainer, model, step)
 
             # Log all collected stats at once using trainer's fabric instance
             if (
@@ -303,11 +312,11 @@ class TrainingHealthTracker(BaseCallback):
             ):
                 trainer.fabric.log_dict(
                     self._temp_cache["scalars"],
-                    step=current_step,
+                    step=step,
                 )
 
             if self.keep_cache:
-                self._cache["step"].append(torch.tensor(current_step))
+                self._cache["step"].append(torch.tensor(step))
                 for key, value in self._temp_cache["scalars"].items():
                     self._cache[key].append(value)
                 for key, value in self._temp_cache["histograms"].items():
@@ -318,6 +327,20 @@ class TrainingHealthTracker(BaseCallback):
         """Called at the end of a training batch - clear temporary cache."""
         self._temp_cache["scalars"].clear()
         self._temp_cache["histograms"].clear()
+        self._remove_activation_hooks()
+
+    def on_fit_end(self, **kwargs):
+        """Clean up activation hooks at the end of training."""
+        self._remove_activation_hooks()
+
+    def on_validation_epoch_start(self, *, trainer: Any, **kwargs):
+        # Temporarily remove any hooks for validation
+        self._remove_activation_hooks()
+
+    def on_save_checkpoint(
+        self, *, state: dict[str, Any], trainer: Any | None = None, **kwargs
+    ):
+        self._remove_activation_hooks()
 
     def _collect_parameter_stats(self, trainer, model, step: int):
         """Collect gradient and weight statistics in a single parameter iteration."""
@@ -380,17 +403,13 @@ class TrainingHealthTracker(BaseCallback):
             return True
         return self.filter_activations(name, module_type)
 
-    def _register_activation_hooks(self, model, trainer):
+    def _register_activation_hooks(self, model, trainer, step: int):
         """Register forward hooks to accumulate activations."""
         cache = self._temp_cache  # alias
 
         def create_activation_hook(name):
             def hook(module, input, output):
-                # Use the current step stored during on_train_batch_start
-                current_step = getattr(self, "_current_step", 0)
-                if isinstance(output, torch.Tensor) and (
-                    current_step % self.log_freq == 0
-                ):
+                if isinstance(output, torch.Tensor) and (step % self.log_freq == 0):
                     output = output.detach()
                     for stat_name, stat_fn in self.log_activations.items():
                         cache["activations/" + name + "/" + stat_name] = stat_fn(output)
@@ -406,7 +425,7 @@ class TrainingHealthTracker(BaseCallback):
                             output,
                             counts,
                             bin_edges,
-                            current_step,
+                            step,
                         )
 
             return hook
@@ -416,16 +435,6 @@ class TrainingHealthTracker(BaseCallback):
             if self._should_track_activation(name, type(module)):
                 hook = module.register_forward_hook(create_activation_hook(name))
                 self._hooks.append(hook)
-
-    def on_validation_epoch_start(self, *, trainer: Any, **kwargs):
-        # Temporarily remove any hooks
-        for hook in self._hooks:
-            hook.remove()
-        self._hooks = []
-
-    def on_validation_epoch_end(self, *, trainer: Any, **kwargs):
-        # Re-register hooks for activation tracking
-        self._register_activation_hooks(trainer.state["model"], trainer)
 
     def _log_histograms(self, trainer, name, output, counts, bin_edges, step):
         for logger in trainer.fabric.loggers:
@@ -443,7 +452,7 @@ class TrainingHealthTracker(BaseCallback):
         output: torch.Tensor,
         counts: np.ndarray,
         bin_edges: np.ndarray,
-        current_step: int,
+        step: int,
     ):
         cum_counts = np.cumsum(np.greater(counts, 0))
         start, end = np.searchsorted(cum_counts, [0, cum_counts[-1] - 1], side="right")
@@ -470,7 +479,7 @@ class TrainingHealthTracker(BaseCallback):
             sum_squares=output.pow(2).sum().item(),
             bucket_limits=bin_edges.tolist(),
             bucket_counts=counts.tolist(),
-            global_step=current_step,
+            global_step=step,
             walltime=None,
         )
 
@@ -480,18 +489,16 @@ class TrainingHealthTracker(BaseCallback):
         name: str,
         counts: np.ndarray,
         bin_edges: np.ndarray,
-        current_step: int,
+        step: int,
     ):
         import wandb
 
         logger.experiment.log(
-            {name + "/hist": wandb.Histogram(np_histogram=(counts, bin_edges))},
-            step=current_step,
+            {
+                name + "/hist": wandb.Histogram(np_histogram=(counts, bin_edges)),
+                "trainer/global_step": step,
+            },
         )
-
-    def on_fit_end(self, **kwargs):
-        """Clean up activation hooks at the end of training."""
-        self._remove_activation_hooks()
 
     def _remove_activation_hooks(self):
         """Remove activation hooks."""

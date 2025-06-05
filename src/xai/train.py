@@ -14,6 +14,7 @@ from xai.callbacks import (
     ModelSummaryCallback,
     PrintCallback,
     TimingCallback,
+    TrainingHealthTracker,
 )
 
 # Lightning Fabric imports
@@ -124,17 +125,18 @@ def main(cfg: DictConfig):
 
     # %% Set up training
     callbacks = [
-        # TrainingHealthTracker(
-        #     log_freq=12,
-        #     keep_cache=False,
-        #     filter_grads=lambda x: "_forward_module" in x,
-        #     filter_weights=lambda x: "_forward_module" in x,
-        #     filter_activations=lambda x, m: ("_forward_module" in x)
-        #     and (
-        #         m.__name__ in ("Linear", "TransformerEncoderLayer", "Embedding", "Conv1d")
-        #     ),
-        # ),
-        PrintCallback(log_freq=20),
+        TrainingHealthTracker(
+            log_freq=50,
+            keep_cache=False,
+            filter_grads=lambda x: "_forward_module" in x,
+            filter_weights=lambda x: "_forward_module" in x,
+            filter_activations=lambda x, m: ("_forward_module" in x)
+            and (
+                m.__name__
+                in ("Linear", "TransformerEncoderLayer", "Embedding", "Conv1d")
+            ),
+        ),
+        PrintCallback(log_freq=1 if cfg.debug else 20),
         TimingCallback(log_freq=500),
         ModelSummaryCallback(),
         LossLoggingCallback(),
@@ -170,3 +172,5 @@ def main(cfg: DictConfig):
 
 if __name__ == "__main__":
     main()
+
+# %%

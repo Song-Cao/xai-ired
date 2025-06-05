@@ -43,8 +43,8 @@ cfg = build_hydra_config(
         "experiment=03_dyab_style_baseline",
         "task=extrapolate_from_doubles",
         "model=dyab",
-        f"+debug={debug}",
-        f"+compile={compile}",
+        f"++debug={debug}",
+        f"++compile={compile}",
     ]
 )
 auto_adjust_config(cfg, debug=debug)
