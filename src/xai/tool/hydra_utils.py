@@ -1,11 +1,15 @@
 import os
 import subprocess
+import sys
 from collections.abc import Sequence
 
+import torch
 from hydra import compose, initialize_config_dir
-from omegaconf import OmegaConf
+from loguru import logger
+from omegaconf import OmegaConf, open_dict
 
 from xai.constants import PROJECT_PATH
+from xai.tool.clean import is_ipython
 
 
 def build_hydra_config(
@@ -52,3 +56,50 @@ def git_commit_resolver():
 
 # Register the resolvers
 OmegaConf.register_new_resolver("git_commit", git_commit_resolver)
+
+
+# ... to edit the config
+def auto_adjust_config(cfg, debug: bool = False):
+    with open_dict(cfg):
+        if debug:
+            logger.warning("Running in debug mode.")
+            for loader in cfg.loader.values():
+                loader.num_workers = 0
+                loader.prefetch_factor = None
+                loader.persistent_workers = False
+            cfg.debug = True
+
+        # ... handle overfitting case with a tag
+        if cfg.trainer.get("limit_train_batches", None) not in (None, float("inf")):
+            logger.info("Running in overfit mode.")
+            cfg.tags += ["overfit"] if "overfit" not in cfg.tags else None
+        else:
+            cfg.trainer.limit_train_batches = float("inf")
+
+        # ... handling notebook mode
+        if is_ipython():
+            logger.info("Running in notebook mode.")
+            cfg.compile = False
+            cfg.tags += ["notebook"] if "notebook" not in cfg.tags else None
+
+        # ... handling training on mac OS
+        if sys.platform == "darwin":
+            logger.info("Training on mac OS.")
+            # Check current start method
+            try:
+                current_method = torch.multiprocessing.get_start_method()
+                if current_method != "fork":
+                    torch.multiprocessing.set_start_method("fork", force=True)
+                    logger.info(
+                        f"Changed multiprocessing start method from '{current_method}' to 'fork'"
+                    )
+                else:
+                    logger.info("Multiprocessing start method already set to 'fork'")
+            except RuntimeError as e:
+                logger.warning(f"Could not set multiprocessing start method: {e}")
+
+            for loader in cfg.loader.values():
+                loader.num_workers = 0
+                loader.pin_memory = False
+                loader.prefetch_factor = None
+                loader.persistent_workers = False
