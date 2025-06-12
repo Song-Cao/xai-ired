@@ -23,7 +23,7 @@ from lightning.fabric.strategies import DDPStrategy, Strategy
 from lightning.fabric.wrappers import (
     _FabricDataLoader,
 )
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 
@@ -333,6 +333,14 @@ class FabricTrainer(ABC):
         self.n_batches_per_epoch = math.ceil(
             self.n_examples_per_epoch / self.fabric.world_size
         )
+
+        # ... log hyperparameters
+        cfg_to_log = self.state["cfg"]
+        if isinstance(cfg_to_log, DictConfig):
+            cfg_to_log = OmegaConf.to_container(cfg_to_log, resolve=True)
+        for logger in self.fabric.loggers:
+            if logger.__class__.__name__ in ["WandbLogger", "TensorBoardLogger"]:
+                logger.log_hyperparams(cfg_to_log)
 
         # ... setup training and validation dataloaders with Fabric
         train_loader = self.fabric.setup_dataloaders(
