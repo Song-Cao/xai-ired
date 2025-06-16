@@ -4,11 +4,6 @@ from torch import nn
 from xai.model.modules.mixin import SummaryMixin, SymmetricAntisymmetricMixin
 
 
-class ConstantLRScheduler(torch.optim.lr_scheduler.LambdaLR):
-    def __init__(self, optimizer):
-        super().__init__(optimizer, lambda x: 1.0)
-
-
 class BasicBlock1D(nn.Module):
     """Basic residual block for 1D ResNet"""
 

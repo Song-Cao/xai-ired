@@ -28,6 +28,7 @@ from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 
 from xai.callbacks import BaseCallback
+from xai.common import default
 from xai.tool.torch_utils import RankedLogger, compute_grad_norm, print_rank_0
 
 log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
@@ -117,6 +118,14 @@ class LinearWarmupCosineDecayLRScheduler(LRScheduler):
         return [lr for _ in self.optimizer.param_groups]
 
 
+class ConstantLRScheduler(torch.optim.lr_scheduler.LambdaLR):
+    """A constant learning rate scheduler that does not change the learning rate."""
+
+    def __init__(self, optimizer):
+        super().__init__(optimizer, lambda x: 1.0)
+        self.optimizer = optimizer
+
+
 @dataclass
 class CheckpointConfig:
     path: Path
@@ -134,7 +143,8 @@ class FabricTrainer(ABC):
         precision: str | int = "32-true",
         callbacks: BaseCallback | list[BaseCallback] | None = None,
         loggers: Logger | list[Logger] | None = None,
-        max_epochs: int = 1000,
+        max_epochs: int | None = 1000,
+        max_steps: int | None = None,
         grad_accum_steps: int = 1,
         validate_every_n_epochs: int = 1,
         n_examples_per_epoch: int = 24_000,
@@ -193,6 +203,10 @@ class FabricTrainer(ABC):
                 find_unused_parameters=find_unused_parameters,
             )
 
+        # Ensure callbacks and loggers are lists or None (avoids issues e.g. where they are given as ListConfigs from hydra)
+        callbacks = list(callbacks) if callbacks else None
+        loggers = list(loggers) if loggers else None
+
         # See (1) for initialization arguments for Fabric()
         self.fabric = L.Fabric(
             accelerator=accelerator,
@@ -200,7 +214,7 @@ class FabricTrainer(ABC):
             devices=devices_per_node,
             num_nodes=num_nodes,
             precision=precision,
-            callbacks=callbacks,
+            callbacks=list(callbacks),
             loggers=loggers,
         )
 
@@ -210,6 +224,7 @@ class FabricTrainer(ABC):
 
         # Stopping
         self.max_epochs = max_epochs
+        self.max_steps = max_steps
         self.should_stop = False
         self.n_examples_per_epoch = n_examples_per_epoch
         self.limit_train_batches = limit_train_batches
@@ -407,10 +422,15 @@ class FabricTrainer(ABC):
             self.state["current_epoch"] += 1
 
             # Stopping conditions
-            if (
-                self.max_epochs is not None
-                and self.state["current_epoch"] >= self.max_epochs
-            ):
+            if self.state["current_epoch"] >= default(self.max_epochs, float("inf")):
+                log_rank_0.info(
+                    f"Stopping condition: max_epochs={self.state['current_epoch']} >= {self.max_epochs}"
+                )
+                self.should_stop = True
+            if self.state["global_step"] >= default(self.max_steps, float("inf")):
+                log_rank_0.info(
+                    f"Stopping condition: max_steps={self.state['global_step']} >= {self.max_steps}"
+                )
                 self.should_stop = True
 
         # Reset for next `fit()` call

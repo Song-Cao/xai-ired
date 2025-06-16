@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+from lightning.fabric.utilities.rank_zero import rank_zero_only
 from lightning.fabric.wrappers import _FabricOptimizer
 
 from xai.tool.torch_utils import get_memory_usage, print_rank_0
@@ -170,25 +171,29 @@ class TimingCallback(BaseCallback):
             # Log timings
             trainer.fabric.log_dict(timings, step=step)
 
-            # Print timings
-            box_width = (
-                max(len(str(k)) + len(f"{v:.3f}") + 4 for k, v in timings.items()) + 4
-            )
-            border = "+" + "-" * box_width + "+"
+            if trainer.fabric.is_global_zero:
+                self._print_timings(timings)
 
-            print_rank_0(border)
-            header = f"Timing stats (over {self.n_steps_since_last_log} steps)"
-            padding = box_width - len(header) - 4
-            print_rank_0(f"| {header:<{padding}} ")
-            print_rank_0(border)
-            for k, v in timings.items():
-                row = f"{k}: {v:.3f}"
-                padding = box_width - len(row) - 4
-                print_rank_0(f"| {row:<{padding}} ")
-            print_rank_0(border)
+    def _print_timings(self, timings: dict[str, float]):
+        # Print timings
+        box_width = (
+            max(len(str(k)) + len(f"{v:.3f}") + 4 for k, v in timings.items()) + 4
+        )
+        border = "+" + "-" * box_width + "+"
 
-            # Reset step counter
-            self.n_steps_since_last_log = 0
+        print_rank_0(border)
+        header = f"Timing stats (over {self.n_steps_since_last_log} steps)"
+        padding = box_width - len(header) - 4
+        print_rank_0(f"| {header:<{padding}} ")
+        print_rank_0(border)
+        for k, v in timings.items():
+            row = f"{k}: {v:.3f}"
+            padding = box_width - len(row) - 4
+            print_rank_0(f"| {row:<{padding}} ")
+        print_rank_0(border)
+
+        # Reset step counter
+        self.n_steps_since_last_log = 0
 
 
 SUMMARY_STATISTICS = types.MappingProxyType(
@@ -281,6 +286,7 @@ class TrainingHealthTracker(BaseCallback):
                 "Otherwise the data will be computed but not logged."
             )
 
+    @rank_zero_only
     def on_train_batch_start(self, *, trainer, **kwargs):
         step = trainer.state["global_step"]
         model = trainer.state["model"]
@@ -289,6 +295,7 @@ class TrainingHealthTracker(BaseCallback):
         ):
             self._register_activation_hooks(model, trainer, step)
 
+    @rank_zero_only
     def on_before_optimizer_step(self, trainer: Any | None = None, **kwargs):
         """Log gradients, weights, and activations before optimizer step."""
         step = trainer.state.get("global_step", 0)
@@ -337,6 +344,7 @@ class TrainingHealthTracker(BaseCallback):
         # Temporarily remove any hooks for validation
         self._remove_activation_hooks()
 
+    @rank_zero_only
     def on_save_checkpoint(
         self, *, state: dict[str, Any], trainer: Any | None = None, **kwargs
     ):
@@ -436,6 +444,7 @@ class TrainingHealthTracker(BaseCallback):
                 hook = module.register_forward_hook(create_activation_hook(name))
                 self._hooks.append(hook)
 
+    @rank_zero_only
     def _log_histograms(self, trainer, name, output, counts, bin_edges, step):
         for logger in trainer.fabric.loggers:
             if logger.__class__.__name__ == "TensorBoardLogger":
@@ -445,6 +454,7 @@ class TrainingHealthTracker(BaseCallback):
             elif logger.__class__.__name__ == "WandbLogger":
                 self._log_wandb_histogram(logger, name, counts, bin_edges, step)
 
+    @rank_zero_only
     def _log_tensorboard_histogram(
         self,
         logger: "TensorBoardLogger",
@@ -483,6 +493,7 @@ class TrainingHealthTracker(BaseCallback):
             walltime=None,
         )
 
+    @rank_zero_only
     def _log_wandb_histogram(
         self,
         logger: "WandbLogger",

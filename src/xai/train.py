@@ -1,4 +1,3 @@
-# %% Imports
 import os
 
 import hydra
@@ -7,7 +6,7 @@ import numpy as np
 import pandas as pd
 import torch
 from loguru import logger
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 from xai.callbacks import (
     LossLoggingCallback,
@@ -31,10 +30,22 @@ from xai.tool import clean, mutation
 from xai.tool.h5 import H5EmbeddingStore
 from xai.tool.hydra_utils import auto_adjust_config
 from xai.tool.torch_utils import get_device
-from xai.trainer.regressor import AntiSymmetricRegressionTrainer
 
 lt.monkey_patch()
-clean.clean()
+
+if clean.is_ipython():
+    # For debugging in an interactive session
+    clean.clean()
+    from xai.tool.hydra_utils import build_hydra_config
+
+    cfg = build_hydra_config(
+        overrides=[
+            "experiment=03_dyab_style_baseline",
+            "task=extrapolate_from_doubles",
+            "model=dyab",
+        ]
+    )
+    auto_adjust_config(cfg, debug=True)
 
 
 @hydra.main(
@@ -72,6 +83,14 @@ def main(cfg: DictConfig):
     data["aa_seq"] = data["aa_variant"].apply(
         lambda x: mutation.Variant.from_str(x).get_sequence(wildtype=SRIRED_WT_SEQ)
     )
+    if cfg.task.get("remove_inactives", False):
+        with open_dict(cfg):
+            cfg.tags += ["no_inactives"]
+        is_inactive = data.fitness_combined < -5
+        logger.info(
+            f"... removing {is_inactive.sum()} inactive sequences. {is_inactive.sum() / len(data):.2%}. Left: {len(data) - is_inactive.sum()}"
+        )
+        data = data[~is_inactive].reset_index(drop=True)
     train = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.train))).copy()
     val = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.val))).copy()
 
@@ -119,50 +138,48 @@ def main(cfg: DictConfig):
         num_workers=cfg.loader.val.num_workers,
         collate_fn=lambda x: pair_collate(x, embedder),
     )
-    # ... attempt getting a test batch
-    test_batch = next(iter(pair_loader))
+    # ... attempt getting a test batch of each loader for a quick check
+    train_batch = next(iter(pair_loader))
     val_batch = next(iter(val_loader))
 
     # %% Set up training
+    loggers = list(hydra.utils.instantiate(cfg.logger).values())
+
     callbacks = [
-        TrainingHealthTracker(
-            log_freq=50,
-            keep_cache=False,
-            filter_grads=lambda x: "_forward_module" in x,
-            filter_weights=lambda x: "_forward_module" in x,
-            filter_activations=lambda x, m: ("_forward_module" in x)
-            and (
-                m.__name__
-                in ("Linear", "TransformerEncoderLayer", "Embedding", "Conv1d")
-            ),
-        ),
         PrintCallback(log_freq=1 if cfg.debug else 20),
-        TimingCallback(log_freq=500),
+        TimingCallback(log_freq=5 if cfg.debug else 500),
         ModelSummaryCallback(),
         LossLoggingCallback(),
     ]
-    loggers = list(hydra.utils.instantiate(cfg.logger).values())
-    # loggers = []
+    if cfg.get("debug", False):
+        callbacks += [
+            TrainingHealthTracker(
+                log_freq=50,
+                keep_cache=True if cfg.get("debug", False) or not loggers else False,
+                filter_grads=lambda x: "_forward_module" in x,
+                filter_weights=lambda x: "_forward_module" in x,
+                filter_activations=lambda x, m: ("_forward_module" in x)
+                and (
+                    m.__name__
+                    in ("Linear", "TransformerEncoderLayer", "Embedding", "Conv1d")
+                ),
+            )
+        ]
+
     model = hydra.utils.instantiate(cfg.model)
     if cfg.get("compile", False):
         model = torch.compile(model)
     try:
-        optimizer = hydra.utils.call(cfg.trainer.optimizer, model.parameters())
+        optimizer = hydra.utils.call(cfg.optimizer, model.parameters())
     except Exception:
-        optimizer = hydra.utils.call(cfg.trainer.optimizer, model)
-    scheduler = hydra.utils.call(cfg.trainer.scheduler, optimizer)
-    trainer = AntiSymmetricRegressionTrainer(
+        optimizer = hydra.utils.call(cfg.optimizer, model)
+    scheduler = hydra.utils.call(cfg.scheduler, optimizer)
+    trainer = hydra.utils.instantiate(
+        cfg.trainer,
         accelerator="auto",
         callbacks=callbacks,
         loggers=loggers,
-        clip_grad_max_norm=cfg.trainer.clip_grad_max_norm,
-        prevalidate=cfg.trainer.prevalidate,
-        checkpoint_every_n_epochs=cfg.trainer.checkpoint_every_n_epochs,
-        validate_every_n_epochs=cfg.trainer.validate_every_n_epochs,
-        limit_train_batches=cfg.trainer.limit_train_batches,
-        limit_val_batches=cfg.trainer.limit_val_batches,
-        output_dir=cfg.paths.output,
-        max_epochs=cfg.trainer.max_epochs,
+        _convert_="object",
     )
     print("... setting up trainer ...")
     trainer.setup(model, optimizer, scheduler, cfg)

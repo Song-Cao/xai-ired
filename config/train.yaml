@@ -9,8 +9,9 @@ defaults:
   - logger: default
   - trainer: default
   - paths: m1
+  - optimizer: adamw
+  - scheduler: linear_cosine
   # - callbacks: default
-  # - paths: default
   # - datasets: ???
   - hydra: default
   # - task: extrapolate_from_doubles

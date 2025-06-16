@@ -7,6 +7,17 @@ from xai.trainer.base import FabricTrainer
 
 
 class AntiSymmetricRegressionTrainer(FabricTrainer):
+    def __init__(
+        self,
+        *,
+        symmetrize: bool = False,
+        symmetrize_weight: float = 1.0,
+        **trainer_kwargs,
+    ):
+        super().__init__(**trainer_kwargs)
+        self.symmetrize = symmetrize
+        self.symmetrize_weight = symmetrize_weight
+
     def loss_fn(self, pred, target):
         assert_same_shape(pred, target)
         per_sample_loss = nn.functional.mse_loss(pred, target, reduction="none")
@@ -20,19 +31,22 @@ class AntiSymmetricRegressionTrainer(FabricTrainer):
 
     def training_step(self, batch, batch_idx, is_accumulating: bool = False):
         model = self.state["model"]
-        cfg = self.state["cfg"]
 
         x = batch["data"]["embedding"]
         B, L, D = x.shape
         y = batch["data"]["fitness"]
 
-        if cfg.trainer.get("symmetrize", False):
-            symm, pred = model.forward_symm_antisymm(x)
+        if self.symmetrize:
+            symm, asym = model.forward_symm_antisymm(x)
+            pred = symm + asym
+
             pred = pred.squeeze()
             loss_dict = self.loss_fn(pred, y)
             loss_dict["loss_pred"] = loss_dict["loss"]
             loss_dict["loss_symm"] = self.loss_fn(symm, torch.zeros_like(symm))["loss"]
-            loss = loss_dict["loss_pred"] + loss_dict["loss_symm"]
+            loss = (
+                loss_dict["loss_pred"] + self.symmetrize_weight * loss_dict["loss_symm"]
+            )
         else:
             pred = model(x)
             pred = pred.squeeze()
@@ -50,19 +64,21 @@ class AntiSymmetricRegressionTrainer(FabricTrainer):
 
     def validation_step(self, batch, batch_idx):
         model = self.state["model"]
-        cfg = self.state["cfg"]
 
         x = batch["data"]["embedding"]
         B, L, D = x.shape
         y = batch["data"]["fitness"]
 
-        if cfg.trainer.get("symmetrize", False):
-            symm, pred = model.forward_symm_antisymm(x)
+        if self.symmetrize:
+            symm, asym = model.forward_symm_antisymm(x)
+            pred = symm + asym
             pred = pred.squeeze()
             loss_dict = self.loss_fn(pred, y)
             loss_dict["loss_pred"] = loss_dict["loss"]
             loss_dict["loss_symm"] = self.loss_fn(symm, torch.zeros_like(symm))["loss"]
-            loss = loss_dict["loss_pred"] + loss_dict["loss_symm"]
+            loss = (
+                loss_dict["loss_pred"] + self.symmetrize_weight * loss_dict["loss_symm"]
+            )
         else:
             pred = model(x)
             pred = pred.squeeze()

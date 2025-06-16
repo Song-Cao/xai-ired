@@ -30,7 +30,7 @@ from xai.tool import clean, mutation
 from xai.tool.h5 import H5EmbeddingStore
 from xai.tool.hydra_utils import auto_adjust_config, build_hydra_config
 from xai.tool.torch_utils import get_device
-from xai.trainer.regressor import AntiSymmetricRegressionTrainer
+from xai.trainer.antisymmetric_regressor import AntiSymmetricRegressionTrainer
 
 lt.monkey_patch()
 clean.clean()
