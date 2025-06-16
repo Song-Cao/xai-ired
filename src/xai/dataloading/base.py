@@ -1,13 +1,25 @@
 import itertools
 from collections import defaultdict
+from enum import IntEnum
 
 import numpy as np
 import pandas as pd
+import scipy.stats as stats
 import torch
 from loguru import logger
 
 from xai.embedding.base import EmbedderWithCache
 from xai.tool.torch_utils import device_of
+
+
+class Label(IntEnum):
+    P1_IS_BETTER = 0
+    SIMILAR = 1
+    P0_IS_BETTER = 2
+
+    @classmethod
+    def get_cost_matrix(cls):
+        return np.array([[0, 1, 2], [1, 0, 1], [2, 1, 0]])
 
 
 class PairSampler:
@@ -125,17 +137,43 @@ def pair_collate(
 
     # Process batch data
     for pair in batch:
-        meta["var"].append((pair[0].aa_variant, pair[1].aa_variant))
-        meta["seq"].extend([pair[0].aa_seq, pair[1].aa_seq])
-        meta["idx"].append((pair[0].name, pair[1].name))
-        meta["fitness"].extend([pair[1].fitness_combined, pair[0].fitness_combined])
-        meta["std"].extend([pair[0].std_combined, pair[1].std_combined])
-        data["fitness"].append(
-            float(pair[1].fitness_combined - pair[0].fitness_combined)
+        p0, p1 = pair
+        # ... metadata
+        meta["var"].append((p0.aa_variant, p1.aa_variant))
+        meta["seq"].extend([p0.aa_seq, p1.aa_seq])
+        meta["idx"].append((p0.name, p1.name))
+        meta["fitness"].extend([p1.fitness_combined, p0.fitness_combined])
+        meta["std"].extend([p0.std_combined, p1.std_combined])
+        meta["has_s1_in_all_replica"].extend(
+            [p0.has_s1_in_all_replica, p1.has_s1_in_all_replica]
         )
-        data["std"].append(
-            float(np.sqrt(pair[0].std_combined ** 2 + pair[1].std_combined ** 2))
+
+        # ... data (test hypothesis p1 > p0)
+        fitness = p1.fitness_combined - p0.fitness_combined
+        std = np.sqrt(p0.std_combined**2 + p1.std_combined**2)
+        zscore = fitness / std
+        pval = 1 - stats.norm.cdf(zscore)
+        if pval < 0.10:
+            label = Label.P1_IS_BETTER  # p1 > p0
+        elif pval < 0.90:
+            label = Label.SIMILAR  # p1 ~ p0
+        else:
+            label = Label.P0_IS_BETTER  # p1 < p0
+
+        data["fitness"].append(float(fitness))
+        data["std"].append(float(std))
+        data["zscore"].append(float(zscore))
+        data["pval_p1>p0"].append(float(pval))
+        data["label"].append(label.value)
+
+        # Quality criterion:
+        high_quality = (
+            (p0.has_s1_in_all_replica)
+            & (p1.has_s1_in_all_replica)
+            & (p0.fitness_combined > -2)
+            & (p1.fitness_combined > -2)
         )
+        data["high_quality"].append(high_quality)
 
     # Get embeddings
     embeddings = embedder.embed(meta["seq"])
@@ -145,6 +183,7 @@ def pair_collate(
     # Tensors
     if device.type == "cpu":
         data_tensors = {
+            # TODO: Fix this
             "embedding": embeddings.pin_memory() if pin_memory else embeddings,
             "fitness": torch.tensor(
                 data["fitness"], dtype=torch.float32, pin_memory=pin_memory
@@ -160,6 +199,10 @@ def pair_collate(
                 data["fitness"], dtype=torch.float32, device=device
             ),
             "std": torch.tensor(data["std"], dtype=torch.float32, device=device),
+            "label": torch.tensor(data["label"], dtype=torch.long, device=device),
+            "high_quality": torch.tensor(
+                data["high_quality"], dtype=torch.bool, device=device
+            ),
         }
 
     # Metadata
