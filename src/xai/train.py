@@ -19,7 +19,6 @@ from xai.callbacks import (
 # Lightning Fabric imports
 from xai.constants import DATA_PATH, PROJECT_PATH, SRIRED_WT_SEQ
 from xai.dataloading.base import (
-    DeterministicPairSampler,
     PairDatasetWrapper,
     PairSampler,
     PandasDataset,
@@ -33,22 +32,7 @@ from xai.tool.hydra_utils import auto_adjust_config
 from xai.tool.torch_utils import RankedLogger, get_device
 
 log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
-
 lt.monkey_patch()
-
-if clean.is_ipython():
-    # For debugging in an interactive session
-    clean.clean()
-    from xai.tool.hydra_utils import build_hydra_config
-
-    cfg = build_hydra_config(
-        overrides=[
-            "experiment=03_dyab_style_baseline",
-            "task=extrapolate_from_doubles",
-            "model=dyab",
-        ]
-    )
-    auto_adjust_config(cfg, debug=True)
 
 
 @hydra.main(
@@ -98,10 +82,7 @@ def main(cfg: DictConfig):
         )
         data = data[~is_inactive].reset_index(drop=True)
 
-    train = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.train))).copy()
-    val = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.val))).copy()
-    _WT_IDX = train.query("aa_variant == 'WT'").index[0]
-    _T241A_IDX = train.query("aa_variant == 'T241A'").index[0]
+    train = data.query(cfg.task.train.query).copy()
 
     # Create dataset
     if cfg.debug:
@@ -119,12 +100,9 @@ def main(cfg: DictConfig):
     else:
         idxs = train.index.values
 
-    train_data = PandasDataset(train)
-    # TODO: 'data' for now since we access based on the index
-    val_data = PandasDataset(data)
-
+    # ... set up training datasets
     if cfg.task.get("contrastive", True):
-        train_data = PairDatasetWrapper(train_data)
+        train_data = PairDatasetWrapper(PandasDataset(train))
         train_sampler = PairSampler(idxs, shuffle=True, symmetric=cfg.task.symmetric)
         train_loader = torch.utils.data.DataLoader(
             train_data,
@@ -135,21 +113,8 @@ def main(cfg: DictConfig):
             prefetch_factor=cfg.loader.train.prefetch_factor,
             persistent_workers=cfg.loader.train.persistent_workers,
         )
-
-        val_data = PairDatasetWrapper(val_data)
-        val_sampler = DeterministicPairSampler(
-            np.array(
-                [[si, i] for i in val.index.values for si in [_WT_IDX, _T241A_IDX]]
-            )
-        )
-        val_loader = torch.utils.data.DataLoader(
-            val_data,
-            batch_size=cfg.loader.val.batch_size,
-            sampler=val_sampler,
-            num_workers=cfg.loader.val.num_workers,
-            collate_fn=lambda x: pair_collate(x, embedder),
-        )
     else:
+        train_data = PandasDataset(train)
         train_loader = torch.utils.data.DataLoader(
             train_data,
             batch_size=cfg.loader.train.batch_size,
@@ -158,21 +123,45 @@ def main(cfg: DictConfig):
             shuffle=True,
         )
 
-        val_data = PandasDataset(val)
-        val_loader = torch.utils.data.DataLoader(
-            val_data,
+    # ... set up validation tasks
+    val_idx, val_data, val_sampler, val_loaders = {}, {}, {}, {}
+    for name, idx_fn in cfg.task.get("val", {}).items():
+        if idx_fn is None:
+            log_rank_0.warning(
+                f"... skipping {name=} since index generating function is None."
+            )
+            continue
+        val_idx[name] = hydra.utils.instantiate(idx_fn, data=data)
+        val_subset = data.iloc[val_idx[name]]
+        val_idx_subset = np.arange(len(val_subset))
+        val_subset.reset_index(drop=False, inplace=True)
+
+        if cfg.task.get("contrastive", True):
+            val_data[name] = PairDatasetWrapper(PandasDataset(val_subset))
+            val_sampler[name] = PairSampler(
+                val_idx_subset, shuffle=False, symmetric=True
+            )
+            collate_fn = lambda x: pair_collate(x, embedder)
+        else:
+            val_data[name] = PandasDataset(val_subset)
+            val_sampler[name] = None
+            collate_fn = lambda x: single_collate(x, embedder)
+
+        val_loaders[name] = torch.utils.data.DataLoader(
+            val_data[name],
             batch_size=cfg.loader.val.batch_size,
+            sampler=val_sampler[name],
             num_workers=cfg.loader.val.num_workers,
-            collate_fn=lambda x: single_collate(x, embedder),
-            shuffle=False,
+            collate_fn=collate_fn,
         )
 
     # ... attempt getting a test batch of each loader for a quick check
     if cfg.get("debug", False):
         train_batch = next(iter(train_loader))
         log_rank_0.info("... successfully loaded a train batch")
-        val_batch = next(iter(val_loader))
-        log_rank_0.info("... successfully loaded a val batch")
+        for name, loader in val_loaders.items():
+            val_batch = next(iter(loader))
+            log_rank_0.info(f"... successfully loaded a val batch for {name=}")
 
     # %% Set up training
     loggers = list(hydra.utils.instantiate(cfg.logger).values())
@@ -219,12 +208,22 @@ def main(cfg: DictConfig):
 
     # %% Fit
     log_rank_0.info("... fitting ...")
-    trainer.fit(train_loader=train_loader, val_loaders={"WT_T241A": val_loader})
+    trainer.fit(train_loader=train_loader, val_loaders=val_loaders)
 
 
 # %% Main loop
 if __name__ == "__main__":
-    if not clean.is_ipython():
-        main()
+    if clean.is_ipython():
+        # For debugging in an interactive session
+        clean.clean()
+        from xai.tool.hydra_utils import build_hydra_config
+
+        cfg = build_hydra_config(
+            overrides=[
+                "experiment=03_dyab_style_baseline",
+                "task=extrapolate_from_doubles",
+            ]
+        )
+        auto_adjust_config(cfg, debug=True)
     else:
-        log_rank_0.info("... running in IPython. Not executing main()")
+        main()

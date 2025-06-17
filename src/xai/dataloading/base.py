@@ -104,6 +104,10 @@ class PandasDataset(torch.utils.data.Dataset):
         self.df = df
         self.transform = transform
 
+    def __repr__(self):
+        n_rows, n_cols = self.df.shape
+        return f"{self.__class__.__name__}({n_rows=}, {n_cols=}) at {hex(id(self))}"
+
     def __len__(self):
         return len(self.df)
 
