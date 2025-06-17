@@ -54,8 +54,6 @@ class AntiSymmetricRegressionTrainer(FabricTrainer):
             loss_dict["loss_pred"] = loss_dict["loss"]
             loss = loss_dict["loss_pred"]
 
-        loss.backward()
-
         return {
             "loss": loss,
             "outputs": {"pred": pred, "true": y},

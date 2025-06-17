@@ -1,0 +1,13 @@
+_target_: xai.trainer.experimental.TripleHeadTrainer
+
+symmetrize: true
+
+max_epochs: 10_000
+max_steps: 1_000_000
+clip_grad_max_norm: 1.0
+
+prevalidate: true
+validate_every_n_epochs: 1
+checkpoint_every_n_epochs: 10
+limit_train_batches: 500
+limit_val_batches: .inf

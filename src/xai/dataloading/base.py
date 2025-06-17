@@ -163,7 +163,6 @@ def pair_collate(
         data["fitness"].append(float(fitness))
         data["std"].append(float(std))
         data["zscore"].append(float(zscore))
-        data["pval_p1>p0"].append(float(pval))
         data["label"].append(label.value)
 
         # Quality criterion:
@@ -181,29 +180,18 @@ def pair_collate(
     embeddings = embeddings.view(N // 2, 2, L, C).diff(dim=1).squeeze(1)
 
     # Tensors
-    if device.type == "cpu":
-        data_tensors = {
-            # TODO: Fix this
-            "embedding": embeddings.pin_memory() if pin_memory else embeddings,
-            "fitness": torch.tensor(
-                data["fitness"], dtype=torch.float32, pin_memory=pin_memory
-            ),
-            "std": torch.tensor(
-                data["std"], dtype=torch.float32, pin_memory=pin_memory
-            ),
-        }
-    else:
-        data_tensors = {
-            "embedding": embeddings,
-            "fitness": torch.tensor(
-                data["fitness"], dtype=torch.float32, device=device
-            ),
-            "std": torch.tensor(data["std"], dtype=torch.float32, device=device),
-            "label": torch.tensor(data["label"], dtype=torch.long, device=device),
-            "high_quality": torch.tensor(
-                data["high_quality"], dtype=torch.bool, device=device
-            ),
-        }
+    pin_memory = pin_memory and (device.type == "cpu")
+    _t = lambda x, dtype: torch.tensor(
+        x, dtype=dtype, pin_memory=pin_memory, device=device
+    )
+    data_tensors = {
+        "embedding": embeddings.pin_memory() if pin_memory else embeddings,
+        "fitness": _t(data["fitness"], dtype=torch.float32),
+        "std": _t(data["std"], dtype=torch.float32),
+        "zscore": _t(data["zscore"], dtype=torch.float32),
+        "label": _t(data["label"], dtype=torch.long),
+        "high_quality": _t(data["high_quality"], dtype=torch.bool),
+    }
 
     # Metadata
     meta_arrays = {
@@ -211,6 +199,8 @@ def pair_collate(
         "fitness": np.asarray(meta["fitness"]),
         "std": np.asarray(meta["std"]),
         "var": np.asarray(meta["var"]),
+        "label": np.asarray(meta["label"], dtype=object),
+        "high_quality": np.asarray(meta["high_quality"]),
     }
 
     return {"data": data_tensors, "meta": meta_arrays}

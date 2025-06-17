@@ -1,0 +1,35 @@
+# @package _global_
+
+defaults:
+  - /embedder/esmc_300m@embedder
+  - override /model: transformer 
+  - override /trainer: triple_head
+  - override /optimizer: adamw
+  - override /scheduler: linear_cosine
+
+name: transformer
+tags:
+ - "debugging"
+ - "transformer"
+ - "parametric"
+ - ${now:%Y-%m-%d}
+ - ${git_commit:}
+seed: 1
+
+model: 
+  cfg:
+    d_out: 4   # 3 labels + 1 fitness
+
+trainer: 
+  symmetrize: true
+
+optimizer:
+  weight_decay: 1e-2
+  lr: ${scheduler.lr_max}
+  betas: [0.9, 0.999]
+
+scheduler:
+  warmup_steps: 100
+  lr_decay_steps: 10000
+  lr_min: 1e-5
+  lr_max: 2e-4

@@ -5,7 +5,7 @@ import lovely_tensors as lt
 import numpy as np
 import pandas as pd
 import torch
-from loguru import logger
+from lightning import fabric
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from xai.callbacks import (
@@ -29,7 +29,9 @@ from xai.embedding.base import EmbedderWithCache
 from xai.tool import clean, mutation
 from xai.tool.h5 import H5EmbeddingStore
 from xai.tool.hydra_utils import auto_adjust_config
-from xai.tool.torch_utils import get_device
+from xai.tool.torch_utils import RankedLogger, get_device
+
+log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
 
 lt.monkey_patch()
 
@@ -56,7 +58,10 @@ if clean.is_ipython():
 def main(cfg: DictConfig):
     auto_adjust_config(cfg)
 
-    logger.info(
+    # Setting random seed
+    fabric.seed_everything(cfg.get("seed"))
+
+    log_rank_0.info(
         f"... using config: \n{'-' * 60}\n{OmegaConf.to_yaml(cfg, resolve=True, sort_keys=True)}\n{'-' * 60}"
     )
 
@@ -87,7 +92,7 @@ def main(cfg: DictConfig):
         with open_dict(cfg):
             cfg.tags += ["no_inactives"]
         is_inactive = data.fitness_combined < -5
-        logger.info(
+        log_rank_0.info(
             f"... removing {is_inactive.sum()} inactive sequences. {is_inactive.sum() / len(data):.2%}. Left: {len(data) - is_inactive.sum()}"
         )
         data = data[~is_inactive].reset_index(drop=True)
@@ -96,7 +101,7 @@ def main(cfg: DictConfig):
 
     # Create dataset
     if cfg.debug:
-        logger.info("... creating sub-dataset for debugging")
+        log_rank_0.warning("... creating sub-dataset for debugging")
 
         def create_sub_dataset(n: int = 64, random_state: int = 28) -> np.ndarray:
             idxs = train.aa_seq.sample(n, random_state=random_state).index.values
@@ -139,15 +144,18 @@ def main(cfg: DictConfig):
         collate_fn=lambda x: pair_collate(x, embedder),
     )
     # ... attempt getting a test batch of each loader for a quick check
-    train_batch = next(iter(pair_loader))
-    val_batch = next(iter(val_loader))
+    if cfg.get("debug", False):
+        train_batch = next(iter(pair_loader))
+        log_rank_0.info("... successfully loaded a train batch")
+        val_batch = next(iter(val_loader))
+        log_rank_0.info("... successfully loaded a val batch")
 
     # %% Set up training
     loggers = list(hydra.utils.instantiate(cfg.logger).values())
 
     callbacks = [
         PrintCallback(log_freq=1 if cfg.debug else 20),
-        TimingCallback(log_freq=5 if cfg.debug else 500),
+        TimingCallback(log_freq=10 if cfg.debug else 500),
         ModelSummaryCallback(),
         LossLoggingCallback(),
     ]
@@ -155,7 +163,7 @@ def main(cfg: DictConfig):
         callbacks += [
             TrainingHealthTracker(
                 log_freq=50,
-                keep_cache=True if cfg.get("debug", False) or not loggers else False,
+                keep_cache=not loggers,
                 filter_grads=lambda x: "_forward_module" in x,
                 filter_weights=lambda x: "_forward_module" in x,
                 filter_activations=lambda x, m: ("_forward_module" in x)
@@ -174,6 +182,7 @@ def main(cfg: DictConfig):
     except Exception:
         optimizer = hydra.utils.call(cfg.optimizer, model)
     scheduler = hydra.utils.call(cfg.scheduler, optimizer)
+    log_rank_0.info(f"Using trainer: {cfg.trainer._target_}")
     trainer = hydra.utils.instantiate(
         cfg.trainer,
         accelerator="auto",
@@ -181,9 +190,9 @@ def main(cfg: DictConfig):
         loggers=loggers,
         _convert_="object",
     )
-    print("... setting up trainer ...")
+    log_rank_0.info("... setting up trainer ...")
     trainer.setup(model, optimizer, scheduler, cfg)
-    print("... fitting ...")
+    log_rank_0.info("... fitting ...")
     trainer.fit(train_loader=pair_loader, val_loaders={"WT_T241A": val_loader})
 
 

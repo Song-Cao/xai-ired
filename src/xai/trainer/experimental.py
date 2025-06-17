@@ -7,70 +7,82 @@ from xai.trainer.base import FabricTrainer
 
 
 class TripleHeadTrainer(FabricTrainer):
-    def calc_loss(self, loss_fn, pred, target, sample_weight=None, **kwargs):
+    def __init__(
+        self, symmetrize: bool = False, symmetrize_weight: float = 1.0, **trainer_kwargs
+    ):
+        super().__init__(**trainer_kwargs)
+        self.symmetrize = symmetrize
+        self.symmetrize_weight = symmetrize_weight
+
+    def calc_loss(self, loss_fn, pred, target, *, sample_weight=None, **kwargs):
         if sample_weight is None:
-            sample_weight = torch.ones_like(pred)
-        assert_same_shape(pred, target)
-        assert_same_shape(sample_weight, pred)
+            sample_weight = torch.ones_like(target)
+        assert_same_shape(sample_weight, target)
 
         per_sample_loss = loss_fn(pred, target, reduction="none", **kwargs)
-        loss = torch.sum(per_sample_loss * sample_weight) / torch.sum(sample_weight)
+        loss = torch.sum(per_sample_loss * sample_weight) / (
+            torch.sum(sample_weight) + 1e-6
+        )
         return {
             "loss_per_sample": per_sample_loss,
             "loss": loss,
         }
 
-    def training_step(self, batch, batch_idx, is_accumulating: bool = False):
+    def step(self, batch, batch_idx):
         model = self.state["model"]
-        cfg = self.state["cfg"]
+        input = batch["data"]
 
-        x = batch["data"]["embedding"]
-        B, L, D = x.shape
-        y = batch["data"]["fitness"]
-
-        if cfg.trainer.get("symmetrize", False):
-            symm, asym = model.forward_symm_antisymm(x)
-            symm.squeeze_()
-            asym.squeeze_()
-            output = dict(label_logits=(symm + asym)[:, :-1], fitness=symm[:, -1])
-            loss_label = self.calc_loss(
-                F.cross_entropy, output["label_logits"], batch["data"]["label"]
-            )
-            loss_fitness = self.calc_loss(
-                F.mse_loss,
-                output["fitness"],
-                batch["data"]["fitness"],
-                sample_weight=batch["data"]["high_quality"].as_type(torch.float32),
+        output = {}
+        if self.symmetrize:
+            symm, asym = model.forward_symm_antisymm(input["embedding"])
+            pred = (symm + asym).squeeze()
+            output.update(
+                {
+                    "symm": symm.squeeze(),
+                    "asym": asym.squeeze(),
+                }
             )
             loss_symm = self.calc_loss(
-                F.mse_loss, symm[:, -1], torch.zeros_like(symm[:, -1])
-            )
-            loss = loss_label["loss"] + loss_fitness["loss"] + loss_symm["loss"]
-            loss_dict = (
-                toolz.keymap(lambda x: x + "_label", loss_label)
-                | toolz.keymap(lambda x: x + "_fitness", loss_fitness)
-                | toolz.keymap(lambda x: x + "_symm", loss_symm)
+                F.mse_loss,
+                output["symm"][:, -1],
+                torch.zeros_like(output["symm"][:, -1]),
             )
         else:
-            y = model(x)
-            y.squeeze_()
-            output = dict(
-                label_logits=y[:, :-1],
-                fitness=y[:, -1],
-            )
-            loss_label = self.calc_loss(
-                F.cross_entropy, output["label_logits"], batch["data"]["label"]
-            )
-            loss_fitness = self.calc_loss(
-                F.mse_loss,
-                output["fitness"],
-                batch["data"]["fitness"],
-                sample_weight=batch["data"]["high_quality"].as_type(torch.float32),
-            )
-            loss = loss_label["loss"] + loss_fitness["loss"]
-            loss_dict = toolz.keymap(lambda x: x + "_label", loss_label) | toolz.keymap(
-                lambda x: x + "_fitness", loss_fitness
-            )
+            pred = model(input["embedding"])
+            loss_symm = {}
+
+        # collect outputs
+        output.update(
+            {
+                "pred": pred.squeeze(),
+                "label_logits": pred[:, :-1],
+                "fitness": pred[:, -1],
+            }
+        )
+
+        # label loss
+        loss_label = self.calc_loss(
+            F.cross_entropy, output["label_logits"], input["label"]
+        )
+
+        # fitness loss
+        loss_fitness = self.calc_loss(
+            F.mse_loss,
+            output["fitness"],
+            input["fitness"],
+            sample_weight=input["high_quality"],
+        )
+
+        loss = (
+            loss_label["loss"]
+            + loss_fitness["loss"]
+            + self.symmetrize_weight * loss_symm.get("loss", 0.0)
+        )
+        loss_dict = (
+            toolz.keymap(lambda x: x + "_label", loss_label)
+            | toolz.keymap(lambda x: x + "_fitness", loss_fitness)
+            | (toolz.keymap(lambda x: x + "_symm", loss_symm) if loss_symm else {})
+        )
 
         # loss_std = self.loss_fn(nn.functional.mse_loss, pred_std, torch.zeros_like(pred_std))
         # loss_confidence
@@ -84,31 +96,8 @@ class TripleHeadTrainer(FabricTrainer):
             "loss_dict": loss_dict,
         }
 
-    # def validation_step(self, batch, batch_idx):
-    #     model = self.state["model"]
-    #     cfg = self.state["cfg"]
+    def training_step(self, batch, batch_idx):
+        return self.step(batch, batch_idx)
 
-    #     x = batch["data"]["embedding"]
-    #     B, L, D = x.shape
-    #     y = batch["data"]["fitness"]
-
-    #     if cfg.trainer.get("symmetrize", False):
-    #         symm, asym = model.forward_symm_antisymm(x)
-    #         pred = symm + asym
-    #         pred = pred.squeeze()
-    #         loss_dict = self.calc_loss(pred, y)
-    #         loss_dict["loss_pred"] = loss_dict["loss"]
-    #         loss_dict["loss_symm"] = self.calc_loss(symm, torch.zeros_like(symm))["loss"]
-    #         loss = loss_dict["loss_pred"] + loss_dict["loss_symm"]
-    #     else:
-    #         pred = model(x)
-    #         pred = pred.squeeze()
-    #         loss_dict = self.calc_loss(pred, y)
-    #         loss_dict["loss_pred"] = loss_dict["loss"]
-    #         loss = loss_dict["loss_pred"]
-
-    #     return {
-    #         "loss": loss,
-    #         "outputs": {"pred": pred, "true": y},
-    #         "loss_dict": loss_dict,
-    #     }
+    def validation_step(self, batch, batch_idx):
+        return self.step(batch, batch_idx)

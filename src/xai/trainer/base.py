@@ -132,6 +132,13 @@ class CheckpointConfig:
     reset_optimizer: bool = False
 
 
+@dataclass
+class StepOutput:
+    loss: torch.Tensor
+    outputs: dict[str, Any]
+    loss_dict: dict[str, torch.Tensor]
+
+
 class FabricTrainer(ABC):
     def __init__(
         self,
@@ -156,6 +163,7 @@ class FabricTrainer(ABC):
         prevalidate: bool = False,
         nccl_timeout: int = 3200,
         find_unused_parameters: bool = False,
+        max_step_nan_grad_tolerance: int = 1,
     ) -> None:
         """Base Trainer class built around Lightning Fabric.
 
@@ -221,6 +229,7 @@ class FabricTrainer(ABC):
         # Training
         self.clip_grad_max_norm = clip_grad_max_norm
         self.grad_accum_steps = grad_accum_steps
+        self.max_step_nan_grad_tolerance = default(max_step_nan_grad_tolerance, 0)
 
         # Stopping
         self.max_epochs = max_epochs
@@ -466,6 +475,7 @@ class FabricTrainer(ABC):
         train_iter = iter(train_loader)
         call("on_after_train_loader_iter", trainer=self)
 
+        n_steps_nan_grad_tolerance = self.max_step_nan_grad_tolerance
         for batch_idx in range(n_batches):
             # (End epoch if stopping training completely or maximum desired batches for this epoch reached)
             if self.should_stop or batch_idx >= limit_batches:
@@ -482,14 +492,15 @@ class FabricTrainer(ABC):
                 trainer=self,
             )
 
-            # Optimizer should step if we've accumulated the desired number of gradients
+            # Train step
             should_optimizer_step = (batch_idx + 1) % self.grad_accum_steps == 0
-            train_step_output = self.training_step(
-                batch=batch,
-                batch_idx=batch_idx,
-                is_accumulating=not should_optimizer_step,
-            )
-            loss = train_step_output["loss"]
+            with self.fabric.no_backward_sync(model, enabled=not should_optimizer_step):
+                train_step_output = self.training_step(
+                    batch=batch,
+                    batch_idx=batch_idx,
+                )
+                loss = train_step_output["loss"] / self.grad_accum_steps
+                self.fabric.backward(loss)
 
             fabric.call(
                 "on_after_train_step",
@@ -513,6 +524,7 @@ class FabricTrainer(ABC):
                         module=model,
                         optimizer=optimizer,
                         max_norm=self.clip_grad_max_norm,
+                        error_if_nonfinite=(self.max_step_nan_grad_tolerance == 0),
                     ).item()
                 else:
                     # ... get grad norm
@@ -520,7 +532,23 @@ class FabricTrainer(ABC):
 
                 # ... step the optimizer
                 # NOTE: This automatically calls `on_after_optimizer_step`, so we do not manually call it here
-                optimizer.step()
+                if torch.isfinite(torch.tensor(grad_norm)):
+                    optimizer.step()
+                    # ... reset the nan grad tolerance counter
+                    n_steps_nan_grad_tolerance = self.max_step_nan_grad_tolerance
+                elif n_steps_nan_grad_tolerance > 0:
+                    log_rank_0.warning(
+                        f"Non-finite grad norm detected ({grad_norm=}); skipping optimizer step. ({n_steps_nan_grad_tolerance=})"
+                    )
+                    # ... decrement the nan grad tolerance counter
+                    n_steps_nan_grad_tolerance -= 1
+                    # FIXME: Manually call the `on_after_optimizer_step` hook, since we're not calling `optimizer.step()`,
+                    #  which would otherwise call it.
+                    call("on_after_optimizer_step", trainer=self, optimizer=optimizer)
+                else:
+                    raise RuntimeError(
+                        f"Non-finite grad norm detected ({grad_norm=}) for {n_steps_nan_grad_tolerance + 1} consecutive steps. Aborting training."
+                    )
 
                 # ... zero gradients
                 optimizer.zero_grad()
@@ -678,7 +706,6 @@ class FabricTrainer(ABC):
         self,
         batch: Any,
         batch_idx: int,
-        is_accumulating: bool,
     ) -> dict[str, Any]:
         """Training step, running forward and backward passes.
 

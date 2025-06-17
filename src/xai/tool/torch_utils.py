@@ -1,5 +1,4 @@
 import logging
-import os
 import socket
 import time
 import warnings
@@ -8,6 +7,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import torch
+from colorlog import ColoredFormatter
 from toolz import valmap
 from torch import Tensor, nn
 from torch._prims_common import DeviceLikeType
@@ -172,7 +172,7 @@ class Timers:
 
 
 class RankedLogger(logging.LoggerAdapter):
-    """A multi-GPU-friendly python command line logger.
+    """A multi-GPU-friendly python command line logger with color support.
 
     Modified from https://github.com/ashleve/lightning-hydra-template/blob/main/src/utils/pylogger.py
     """
@@ -192,11 +192,40 @@ class RankedLogger(logging.LoggerAdapter):
             extra: (Optional) A dict-like object which provides contextual information. See `logging.LoggerAdapter`.
         """
         logger = logging.getLogger(name)
+        logger.propagate = False  # Prevent duplicate messages
+
+        # Add color to the logger
+        log_colors = {
+            "DEBUG": "white",
+            "INFO": "bold_black",
+            "WARNING": "bold_yellow",
+            "ERROR": "bold_red",
+            "CRITICAL": "bold_red,bg_white",
+        }
+        formatter = ColoredFormatter(
+            "%(bold_white)s%(asctime)s%(reset)s | %(log_color)s%(levelname)s%(reset)s | "
+            "%(cyan)s%(filename)s:%(lineno)d%(reset)s|%(cyan)s%(hostname)s:%(process)d|r%(rank)d%(reset)s: "
+            "%(log_color)s%(message)s%(reset)s",
+            log_colors=log_colors,
+            datefmt="%m/%d-%H:%M:%S",
+        )
+
+        # Check if handlers already exist to avoid adding duplicates
+        if not logger.hasHandlers():
+            handler = logging.StreamHandler()
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+
         super().__init__(logger=logger, extra=extra)
         self.rank_zero_only = rank_zero_only
 
     def log(
-        self, level: int, msg: str, rank: int | None = None, *args, **kwargs
+        self,
+        level: int,
+        msg: str,
+        rank: int | None = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> None:
         """Delegate a log call to the underlying logger, after prefixing its message with the rank
         of the process it's being logged from.
@@ -214,14 +243,18 @@ class RankedLogger(logging.LoggerAdapter):
             not self.rank_zero_only or get_rank() == 0
         )
         if not should_log:
-            # ... early exit
             return
 
         msg, kwargs = self.process(msg, kwargs)
         current_rank = get_rank()
         hostname = socket.gethostname()
-        pid = os.getpid()
-        msg = f"[{hostname}:{pid}|rank {current_rank}]: {msg}"
+
+        # Safely handle the extra dictionary
+        if "extra" not in kwargs or kwargs["extra"] is None:
+            kwargs["extra"] = {}
+
+        kwargs["extra"].update({"hostname": hostname, "rank": current_rank})
+
         self.logger.log(level, msg, *args, **kwargs)
 
 
