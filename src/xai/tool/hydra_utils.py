@@ -72,7 +72,8 @@ def auto_adjust_config(cfg, debug: bool = False):
         # ... handle overfitting case with a tag
         if cfg.trainer.get("limit_train_batches", None) not in (None, float("inf")):
             logger.info("Running in overfit mode.")
-            cfg.tags += ["overfit"] if "overfit" not in cfg.tags else None
+            if "overfit" not in cfg.tags:
+                cfg.tags += ["overfit"]
         else:
             cfg.trainer.limit_train_batches = float("inf")
 
@@ -80,7 +81,8 @@ def auto_adjust_config(cfg, debug: bool = False):
         if is_ipython():
             logger.info("Running in notebook mode.")
             cfg.compile = False
-            cfg.tags += ["notebook"] if "notebook" not in cfg.tags else None
+            if "notebook" not in cfg.tags:
+                cfg.tags += ["notebook"]
 
         # ... handling training on mac OS
         if sys.platform == "darwin":

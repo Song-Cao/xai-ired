@@ -65,7 +65,7 @@ def configure_optimizer(
     # Create AdamW optimizer and use the fused version if it is available
     fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
     use_fused = fused_available and torch.cuda.is_available()
-    extra_args = dict(fused=True) if use_fused else dict()
+    extra_args = {"fused": True} if use_fused else {}
     optimizer = torch.optim.AdamW(optim_groups, lr=lr, betas=betas, **extra_args)
     log_rank_0.info(f"using fused AdamW: {use_fused}")
 
