@@ -128,6 +128,75 @@ class PairDatasetWrapper(torch.utils.data.Dataset):
         return data
 
 
+def single_collate(
+    batch: list[pd.Series],
+    embedder: EmbedderWithCache,
+    pin_memory: bool = True,
+) -> dict[str, dict]:
+    """
+    Collate function optimized for multiprocessing DataLoader.
+    Creates tensors on CPU with pinned memory for async GPU transfer.
+    """
+    # ... disable pin_memory for MPS
+    pin_memory = False if not torch.cuda.is_available() else pin_memory
+    device = device_of(embedder)
+    data: dict[str, list] = defaultdict(list)
+    meta: dict[str, list] = defaultdict(list)
+
+    # Process batch data
+    for row in batch:
+        # ... metadata
+        meta["var"].append(row.aa_variant)
+        meta["seq"].append(row.aa_seq)
+        meta["idx"].append(row.name)
+        meta["fitness"].append(row.fitness_combined)
+        meta["std"].append(row.std_combined)
+        meta["has_s1_in_all_replica"].append(row.has_s1_in_all_replica)
+
+        # ... data
+        data["fitness"].append(float(row.fitness_combined))
+        data["std"].append(float(row.std_combined))
+        # ... compute zscore and label
+        zscore = row.fitness_combined / (row.std_combined + 1e-2)
+        pval = 1 - stats.norm.cdf(zscore)
+        # (NOTE: The implicit p0 here is the WT, which is assumed to have fitness 0)
+        if pval < 0.10:
+            label = Label.P1_IS_BETTER  # p1 > p0
+        elif pval < 0.90:
+            label = Label.SIMILAR  # p1 ~ p0
+        else:
+            label = Label.P0_IS_BETTER  # p1 < p0
+
+        high_quality = (row.has_s1_in_all_replica) & (row.fitness_combined > -2)
+        data["zscore"].append(float(zscore))
+        data["label"].append(int(label))
+        data["high_quality"].append(high_quality)
+
+    # Get embeddings
+    seqs = meta.pop("seq")
+    embeddings = embedder.embed(seqs).to(device)  # [B, L, C]
+    data["embedding"] = embeddings
+
+    # Tensors
+    pin_memory = pin_memory and (device.type == "cpu")
+    _t = lambda x, dtype: torch.tensor(
+        x, dtype=dtype, pin_memory=pin_memory, device=device
+    )
+    data_tensors = {
+        "embedding": embeddings.pin_memory() if pin_memory else embeddings,
+        "fitness": _t(data["fitness"], dtype=torch.float32),
+        "std": _t(data["std"], dtype=torch.float32),
+        "zscore": _t(data["zscore"], dtype=torch.float32),
+        "label": _t(data["label"], dtype=torch.long),
+        "high_quality": _t(data["high_quality"], dtype=torch.bool),
+    }
+
+    # Metadata
+    meta_arrays = {key: np.asarray(val) for key, val in meta.items() if key != "seq"}
+
+    return {"data": data_tensors, "meta": meta_arrays}
+
+
 def pair_collate(
     batch: list[tuple[pd.Series, pd.Series]],
     embedder: EmbedderWithCache,
@@ -183,9 +252,10 @@ def pair_collate(
         data["high_quality"].append(high_quality)
 
     # Get embeddings
-    embeddings = embedder.embed(meta["seq"])
-    N, L, C = embeddings.shape
-    embeddings = embeddings.view(N // 2, 2, L, C).diff(dim=1).squeeze(1)
+    seqs = meta.pop("seq")
+    embeddings = embedder.embed(seqs)  # [B*2, L, C]
+    B2, L, C = embeddings.shape
+    embeddings = embeddings.view(B2 // 2, 2, L, C).diff(dim=1).squeeze(1)  # [B, L, C]
 
     # Tensors
     pin_memory = pin_memory and (device.type == "cpu")
@@ -202,13 +272,6 @@ def pair_collate(
     }
 
     # Metadata
-    meta_arrays = {
-        "idx": np.asarray(meta["idx"]),
-        "fitness": np.asarray(meta["fitness"]),
-        "std": np.asarray(meta["std"]),
-        "var": np.asarray(meta["var"]),
-        "label": np.asarray(meta["label"], dtype=object),
-        "high_quality": np.asarray(meta["high_quality"]),
-    }
+    meta_arrays = {key: np.asarray(val) for key, val in meta.items() if key != "seq"}
 
     return {"data": data_tensors, "meta": meta_arrays}

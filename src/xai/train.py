@@ -24,6 +24,7 @@ from xai.dataloading.base import (
     PairSampler,
     PandasDataset,
     pair_collate,
+    single_collate,
 )
 from xai.embedding.base import EmbedderWithCache
 from xai.tool import clean, mutation
@@ -59,7 +60,7 @@ def main(cfg: DictConfig):
     auto_adjust_config(cfg)
 
     # Setting random seed
-    fabric.seed_everything(cfg.get("seed"))
+    fabric.seed_everything(cfg.get("seed", np.random.randint(0, int(1e12))))
 
     log_rank_0.info(
         f"... using config: \n{'-' * 60}\n{OmegaConf.to_yaml(cfg, resolve=True, sort_keys=True)}\n{'-' * 60}"
@@ -96,8 +97,11 @@ def main(cfg: DictConfig):
             f"... removing {is_inactive.sum()} inactive sequences. {is_inactive.sum() / len(data):.2%}. Left: {len(data) - is_inactive.sum()}"
         )
         data = data[~is_inactive].reset_index(drop=True)
+
     train = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.train))).copy()
     val = data.query(" & ".join(map(lambda x: f"({x})", cfg.task.split.val))).copy()
+    _WT_IDX = train.query("aa_variant == 'WT'").index[0]
+    _T241A_IDX = train.query("aa_variant == 'T241A'").index[0]
 
     # Create dataset
     if cfg.debug:
@@ -115,37 +119,57 @@ def main(cfg: DictConfig):
     else:
         idxs = train.index.values
 
-    train_dataset = PandasDataset(train)
-    val_dataset = PandasDataset(data)
-    train_pairs_dataset = PairDatasetWrapper(train_dataset)
-    val_pairs_dataset = PairDatasetWrapper(val_dataset)
+    train_data = PandasDataset(train)
+    # TODO: 'data' for now since we access based on the index
+    val_data = PandasDataset(data)
 
-    pair_sampler = PairSampler(idxs, shuffle=True, symmetric=cfg.task.symmetric)
-    _WT_IDX = train.query("aa_variant == 'WT'").index[0]
-    _T241A_IDX = train.query("aa_variant == 'T241A'").index[0]
-    val_sampler = DeterministicPairSampler(
-        np.array([[si, i] for i in val.index.values for si in [_WT_IDX, _T241A_IDX]])
-    )
+    if cfg.task.get("contrastive", True):
+        train_data = PairDatasetWrapper(train_data)
+        train_sampler = PairSampler(idxs, shuffle=True, symmetric=cfg.task.symmetric)
+        train_loader = torch.utils.data.DataLoader(
+            train_data,
+            batch_size=cfg.loader.train.batch_size,
+            sampler=train_sampler,
+            num_workers=cfg.loader.train.num_workers,
+            collate_fn=lambda x: pair_collate(x, embedder),
+            prefetch_factor=cfg.loader.train.prefetch_factor,
+            persistent_workers=cfg.loader.train.persistent_workers,
+        )
 
-    pair_loader = torch.utils.data.DataLoader(
-        train_pairs_dataset,
-        batch_size=cfg.loader.train.batch_size,
-        sampler=pair_sampler,
-        num_workers=cfg.loader.train.num_workers,
-        collate_fn=lambda x: pair_collate(x, embedder),
-        prefetch_factor=cfg.loader.train.prefetch_factor,
-        persistent_workers=cfg.loader.train.persistent_workers,
-    )
-    val_loader = torch.utils.data.DataLoader(
-        val_pairs_dataset,
-        batch_size=cfg.loader.val.batch_size,
-        sampler=val_sampler,
-        num_workers=cfg.loader.val.num_workers,
-        collate_fn=lambda x: pair_collate(x, embedder),
-    )
+        val_data = PairDatasetWrapper(val_data)
+        val_sampler = DeterministicPairSampler(
+            np.array(
+                [[si, i] for i in val.index.values for si in [_WT_IDX, _T241A_IDX]]
+            )
+        )
+        val_loader = torch.utils.data.DataLoader(
+            val_data,
+            batch_size=cfg.loader.val.batch_size,
+            sampler=val_sampler,
+            num_workers=cfg.loader.val.num_workers,
+            collate_fn=lambda x: pair_collate(x, embedder),
+        )
+    else:
+        train_loader = torch.utils.data.DataLoader(
+            train_data,
+            batch_size=cfg.loader.train.batch_size,
+            num_workers=cfg.loader.train.num_workers,
+            collate_fn=lambda x: single_collate(x, embedder),
+            shuffle=True,
+        )
+
+        val_data = PandasDataset(val)
+        val_loader = torch.utils.data.DataLoader(
+            val_data,
+            batch_size=cfg.loader.val.batch_size,
+            num_workers=cfg.loader.val.num_workers,
+            collate_fn=lambda x: single_collate(x, embedder),
+            shuffle=False,
+        )
+
     # ... attempt getting a test batch of each loader for a quick check
     if cfg.get("debug", False):
-        train_batch = next(iter(pair_loader))
+        train_batch = next(iter(train_loader))
         log_rank_0.info("... successfully loaded a train batch")
         val_batch = next(iter(val_loader))
         log_rank_0.info("... successfully loaded a val batch")
@@ -192,11 +216,15 @@ def main(cfg: DictConfig):
     )
     log_rank_0.info("... setting up trainer ...")
     trainer.setup(model, optimizer, scheduler, cfg)
+
+    # %% Fit
     log_rank_0.info("... fitting ...")
-    trainer.fit(train_loader=pair_loader, val_loaders={"WT_T241A": val_loader})
+    trainer.fit(train_loader=train_loader, val_loaders={"WT_T241A": val_loader})
 
 
+# %% Main loop
 if __name__ == "__main__":
-    main()
-
-# %%
+    if not clean.is_ipython():
+        main()
+    else:
+        log_rank_0.info("... running in IPython. Not executing main()")
