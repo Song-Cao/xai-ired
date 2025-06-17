@@ -21,6 +21,14 @@ class Label(IntEnum):
     def get_cost_matrix(cls):
         return np.array([[0, 1, 2], [1, 0, 1], [2, 1, 0]])
 
+    @property
+    def name(self) -> str:
+        return {
+            self.P1_IS_BETTER: "p1_is_better",
+            self.SIMILAR: "similar",
+            self.P0_IS_BETTER: "p0_is_better",
+        }[self]
+
 
 class PairSampler:
     def __init__(

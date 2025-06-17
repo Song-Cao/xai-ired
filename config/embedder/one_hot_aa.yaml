@@ -1,0 +1,8 @@
+name: one_hot_aa
+device: cpu
+n_channels: 20
+
+model:
+  _target_: xai.embedding.one_hot.OneHotEmbedding
+
+cache: null

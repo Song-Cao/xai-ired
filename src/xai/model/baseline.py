@@ -3,6 +3,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
+from xai.model.modules.mixin import SummaryMixin, SymmetricAntisymmetricMixin
 from xai.tool import mutation
 
 
@@ -76,3 +77,12 @@ class AdditiveBaseline(nn.Module):
 
         # ... return the score
         return torch.tensor(scores, dtype=torch.float32, device=device)
+
+
+class FlattenedLinearBaseline(nn.Module, SummaryMixin, SymmetricAntisymmetricMixin):
+    def __init__(self, d_in: int, d_out: int = 1, bias: bool = False):
+        super().__init__()
+        self.linear = nn.Linear(d_in, d_out, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x.view(x.size(0), -1))

@@ -546,10 +546,12 @@ class PrintCallback(BaseCallback):
         self.log_freq = log_freq
         self.start_time = None
 
+    @rank_zero_only
     def on_train_epoch_start(self, **kwargs):
         """Reset timing at the start of each epoch."""
         self.start_time = time.time()
 
+    @rank_zero_only
     def on_train_batch_end(
         self,
         *,

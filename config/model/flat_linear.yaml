@@ -1,0 +1,4 @@
+_target_: xai.model.baseline.FlattenedLinearBaseline
+d_in: 5800  # (n_channels * n_seqs) = (20 * 290)
+d_out: 1
+bias: false

@@ -7,10 +7,11 @@ defaults:
   - override /optimizer: adamw
   - override /scheduler: linear_cosine
 
-name: transformer
+name: triple_head
 tags:
  - "debugging"
  - "transformer"
+ - "triple_head"
  - "parametric"
  - ${now:%Y-%m-%d}
  - ${git_commit:}

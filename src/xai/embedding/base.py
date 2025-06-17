@@ -28,6 +28,9 @@ class EmbedderWithCache(nn.Module):
             self.model = None
 
     def _from_cache(self, seqs: list[str]) -> tuple[list[int], list[int], list[Tensor]]:
+        if self.cache is None:
+            return [], list(range(len(seqs))), []
+
         cache_hits, cache_misses, cache_values = [], [], []
         for i, seq in enumerate(seqs):
             variant = seq_to_variant(seq)  # TODO: Remove this patch
@@ -47,12 +50,19 @@ class EmbedderWithCache(nn.Module):
         cache_hits, cache_misses, cache_values = self._from_cache(seqs)
 
         # ... embed cache misses
-        computed_values = (
-            self.model.embed([seqs[i] for i in cache_misses]) if cache_misses else []
+        computed_values: list[Tensor] = (
+            [self.model.embed([seqs[i] for i in cache_misses])] if cache_misses else []
         )
 
         # ... stack cache hits and computed values
-        embeddings = torch.stack(cache_values + computed_values)
+        if cache_values:
+            embeddings = torch.stack(cache_values)
+        elif computed_values:
+            embeddings = computed_values[0]
+        elif cache_values and computed_values:
+            embeddings = torch.stack(cache_values + computed_values)
+        else:
+            raise ValueError("No embeddings found")
 
         # ... re-order embeddings to original order
         current_order = torch.tensor(
