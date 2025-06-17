@@ -76,7 +76,7 @@ def main(cfg: DictConfig):
             embeddings_cache = None
 
         if cfg.get("model"):
-            model = cfg.embedder.model
+            model = hydra.utils.instantiate(cfg.embedder.model)
         else:
             model = None
 
