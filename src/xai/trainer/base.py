@@ -33,6 +33,28 @@ from xai.tool.torch_utils import RankedLogger, compute_grad_norm, print_rank_0
 
 log_rank_0 = RankedLogger(__name__, rank_zero_only=True)
 
+### PATCH WANDB LOGGER TO LOG GLOBAL STEP
+# from wandb.integration.lightning.fabric.logger import (
+#     WandbLogger,
+#     _add_prefix,
+#     rank_zero_only,
+# )
+
+# def log_metrics(self, metrics, step=None) -> None:
+#     assert rank_zero_only.rank == 0, "experiment tried to log from global_rank != 0"
+
+#     metrics = _add_prefix(metrics, self._prefix, self.LOGGER_JOIN_CHAR)
+#     if step is not None:
+#         self.experiment.log(
+#             dict(metrics, **{"trainer/global_step": step}), commit=False, step=step
+#         )
+#     else:
+#         self.experiment.log(metrics)
+
+
+# WandbLogger.log_metrics = log_metrics
+### END PATCH WANDB LOGGER TO LOG GLOBAL STEP
+
 
 def configure_optimizer(
     model: nn.Module,
@@ -590,15 +612,20 @@ class FabricTrainer(ABC):
         """
         # ... set model to evaluation mode
         self.state["model"].eval()
+        self.fabric.call("on_validation_loop_start", trainer=self)
 
         with torch.no_grad():
             # ... assert we're in evaluation mode
             assert not self.state["model"].training
 
-            self.fabric.call("on_validation_epoch_start", trainer=self)
-
             # ... iterate over all validation loaders
             for val_loader_name, val_loader in val_loaders.items():
+                self.fabric.call(
+                    "on_validation_epoch_start",
+                    trainer=self,
+                    dataset_name=val_loader_name,
+                )
+
                 log_rank_0.info(
                     f"Running validation on dataset: {val_loader_name}, with {len(val_loader)} batches, with world_size={self.fabric.world_size}."
                 )
@@ -632,10 +659,15 @@ class FabricTrainer(ABC):
                         dataset_name=val_loader_name,
                     )
 
-            self.fabric.call("on_validation_epoch_end", trainer=self)
+                self.fabric.call(
+                    "on_validation_epoch_end",
+                    trainer=self,
+                    dataset_name=val_loader_name,
+                )
 
-            # ... reset the model to training mode
-            self.state["model"].train()
+        # ... reset the model to training mode
+        self.state["model"].train()
+        self.fabric.call("on_validation_loop_end", trainer=self)
 
     def validate(
         self,

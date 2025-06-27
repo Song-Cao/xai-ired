@@ -223,10 +223,10 @@ def pair_collate(
         meta["var"].append((p0.aa_variant, p1.aa_variant))
         meta["seq"].extend([p0.aa_seq, p1.aa_seq])
         meta["idx"].append((p0.name, p1.name))
-        meta["fitness"].extend([p1.fitness_combined, p0.fitness_combined])
-        meta["std"].extend([p0.std_combined, p1.std_combined])
-        meta["has_s1_in_all_replica"].extend(
-            [p0.has_s1_in_all_replica, p1.has_s1_in_all_replica]
+        meta["fitness"].append((p1.fitness_combined, p0.fitness_combined))
+        meta["std"].append((p0.std_combined, p1.std_combined))
+        meta["has_s1_in_all_replica"].append(
+            (p0.has_s1_in_all_replica, p1.has_s1_in_all_replica)
         )
 
         # ... data (test hypothesis p1 > p0)
@@ -245,6 +245,7 @@ def pair_collate(
         data["std"].append(float(std))
         data["zscore"].append(float(zscore))
         data["label"].append(label.value)
+        meta["label"].append(label)
 
         # Quality criterion:
         high_quality = (

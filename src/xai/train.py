@@ -12,6 +12,7 @@ from xai.callbacks import (
     LossLoggingCallback,
     ModelSummaryCallback,
     PrintCallback,
+    RankValidationViaTournament,
     TimingCallback,
     TrainingHealthTracker,
 )
@@ -171,6 +172,10 @@ def main(cfg: DictConfig):
         TimingCallback(log_freq=10 if cfg.debug else 500),
         ModelSummaryCallback(),
         LossLoggingCallback(),
+        RankValidationViaTournament(
+            val_loader_names=None,  # Process all validation datasets
+            save_results=True,
+        ),
     ]
     if cfg.get("debug", False):
         callbacks += [

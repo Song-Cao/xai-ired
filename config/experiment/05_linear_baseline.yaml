@@ -7,7 +7,7 @@ defaults:
   - override /optimizer: adamw
   - override /scheduler: constant
 
-name: flag_linear_baseline
+name: flat_linear_baseline
 tags:
  - "debugging"
  - "linear_baseline"

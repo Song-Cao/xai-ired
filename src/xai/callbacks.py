@@ -1,18 +1,32 @@
 import functools
 import gc
+import pickle
 import time
 import types
 from abc import ABC
 from collections import defaultdict
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 
+import matplotlib.pyplot as plt
 import numpy as np
+import PIL.Image
 import torch
 import torch.nn as nn
 from lightning.fabric.utilities.rank_zero import rank_zero_only
 from lightning.fabric.wrappers import _FabricOptimizer
+from scipy.stats import kendalltau, pearsonr, spearmanr
+from sklearn.metrics import (
+    ConfusionMatrixDisplay,
+    ndcg_score,
+    precision_recall_fscore_support,
+)
+from toolz.curried import merge_with, valfilter
 
-from xai.tool.torch_utils import get_memory_usage, print_rank_0
+import xai.tool.nested_dict as nd
+from xai.tool.torch_utils import get_memory_usage, map_to, print_rank_0
+from xai.tool.tournament import process_round_robin_trueskill
 
 
 class BaseCallback(ABC):
@@ -86,7 +100,9 @@ class BaseCallback(ABC):
         pass
 
     # Validation loop
-    def on_validation_epoch_start(self, *, trainer: Any | None = None, **kwargs):
+    def on_validation_epoch_start(
+        self, *, trainer: Any | None = None, dataset_name: str | None = None, **kwargs
+    ):
         pass
 
     def on_validation_batch_start(
@@ -114,7 +130,9 @@ class BaseCallback(ABC):
     ):
         pass
 
-    def on_validation_epoch_end(self, *, trainer: Any | None = None, **kwargs):
+    def on_validation_epoch_end(
+        self, *, trainer: Any | None = None, dataset_name: str | None = None, **kwargs
+    ):
         pass
 
     # Saving and Loading
@@ -640,7 +658,7 @@ class LossLoggingCallback(BaseCallback):
 
         return loggable
 
-    def on_batch_end(self, name: str, outputs, loss, trainer):
+    def on_batch_end(self, name: str, outputs, loss, trainer, log: bool = True):
         """Collect training loss from each batch."""
         step = trainer.state.get("global_step", 0)
         loss_dict = outputs.get("loss_dict", {})
@@ -648,10 +666,11 @@ class LossLoggingCallback(BaseCallback):
         loggable_components = self._extract_loggable_components(
             loss_dict, prefix=name + "/"
         )
-        trainer.fabric.log_dict(
-            loggable_components,
-            step=step,
-        )
+        if log:
+            trainer.fabric.log_dict(
+                loggable_components,
+                step=step,
+            )
         self.accumulate[f"{name}/loss"].append(loss)
 
     def on_epoch_end(self, name: str, trainer):
@@ -675,7 +694,7 @@ class LossLoggingCallback(BaseCallback):
     def on_train_batch_end(self, *, outputs, trainer, **kwargs):
         """Collect training loss from each batch."""
         loss = outputs["loss"]
-        self.on_batch_end("train", outputs, loss, trainer)
+        self.on_batch_end("train", outputs, loss, trainer, log=True)
 
     def on_train_epoch_end(self, *, trainer=None, **kwargs):
         """Log aggregated training losses at end of epoch."""
@@ -686,7 +705,7 @@ class LossLoggingCallback(BaseCallback):
 
     def on_validation_batch_end(self, *, outputs, dataset_name, trainer=None, **kwargs):
         loss = outputs["loss"]
-        self.on_batch_end("val/" + dataset_name, outputs, loss, trainer)
+        self.on_batch_end("val/" + dataset_name, outputs, loss, trainer, log=False)
 
     def on_validation_epoch_end(self, *, trainer=None, **kwargs):
         """Log aggregated validation losses at end of validation epoch."""
@@ -694,3 +713,439 @@ class LossLoggingCallback(BaseCallback):
         for name in names:
             if name.startswith("val"):
                 self.on_epoch_end(name, trainer)
+
+
+class RankValidationViaTournament(BaseCallback):
+    """Callback to log ranking performance across validation sets.
+
+    Supports both contrastive (tournament-style) and non-contrastive ranking evaluation.
+    Computes ranking correlations, classification metrics, and saves detailed results.
+    """
+
+    def __init__(
+        self,
+        val_loader_names: list[str] | None = None,
+        labels: list[str] | None = ["p1_better", "similar", "p0_better"],
+        save_results: bool = True,
+    ):
+        """
+        Args:
+            val_loader_names: List of validation loader names to process. If None, processes all.
+            labels: List of label names to process. If None, processes all.
+            save_results: Whether to save detailed results to disk as pickle files.
+            compute_tournament_consistency: Whether to compute symmetry metrics for tournament games.
+        """
+        super().__init__()
+        self.val_loader_names = val_loader_names
+        self.save_results = save_results
+        self.labels = labels
+
+        # Will be set & reset during validation
+        self.results_by_dataset = {}
+
+    def should_run(self, dataset_name: str) -> bool:
+        """Check if we should process this dataset."""
+        if self.val_loader_names is None:
+            return True
+        return dataset_name in self.val_loader_names
+
+    def on_validation_epoch_start(
+        self,
+        *,
+        trainer: Any | types.NoneType = None,
+        dataset_name: str | None = None,
+        **kwargs,
+    ):
+        self.results_by_dataset = defaultdict(lambda: defaultdict(list))
+
+    def on_validation_batch_end(
+        self,
+        *,
+        outputs: Any,
+        batch: Any,
+        batch_idx: int,
+        num_batches: int,
+        trainer: Any | None = None,
+        dataset_name: str | None = None,
+        **kwargs,
+    ):
+        """Collect results from each validation batch."""
+        if not self.should_run(dataset_name):
+            return
+
+        # Get cache for this dataset
+        results = self.results_by_dataset[dataset_name]
+
+        # ... and move to CPU to avoid OOM
+        meta = map_to(batch["meta"], device="cpu")
+        outputs = map_to(outputs, device="cpu")
+        data = map_to(batch["data"], device="cpu")
+
+        # ... record outputs and metadata for this batch
+        results["data"].append(valfilter(lambda x: x.dim() == 1, data))
+        results["out"].append(outputs["outputs"])
+        results["loss"].append(
+            {n: v for n, v in outputs["loss_dict"].items() if "per_sample" in n}
+        )
+        results["meta"].append(meta)
+
+    def on_validation_epoch_end(
+        self, *, trainer: Any | None = None, dataset_name: str | None = None, **kwargs
+    ):
+        """Compute and log ranking metrics for all datasets."""
+        # If not rank 0, wait for other ranks and return
+        if trainer.fabric.global_rank != 0:
+            trainer.fabric.barrier()
+            self.results_by_dataset = defaultdict(lambda: defaultdict(list))
+            return
+
+        # If rank 0, merge results from all ranks and log metrics
+        # FIXME: Currently getting a np.str error when all_gather is called
+        # all_results = trainer.fabric.all_gather(self.results_by_dataset)
+        # self.results_by_dataset = defaultdict(lambda: defaultdict(list))
+        # for rank_results in all_results:
+        #     for dataset, results in rank_results.items():
+        #         for key, values in results.items():
+        #             self.results_by_dataset[dataset][key].extend(values)
+
+        trainer.fabric.barrier()
+
+        step = trainer.state["global_step"]
+        epoch = trainer.state["current_epoch"]
+
+        all_metrics = {}
+        all_detailed_results = {}
+        save_path = None
+        if trainer.output_dir:
+            save_path = Path(trainer.output_dir) / "val" / f"{dataset_name}"
+            save_path.mkdir(exist_ok=True)
+
+        for dataset_name, results in self.results_by_dataset.items():
+            get = lambda x: nd.get(results, x)
+
+            results["out"] = merge_with(torch.cat, results["out"])
+            results["loss"] = merge_with(torch.cat, results["loss"])
+            results["meta"] = merge_with(np.concatenate, results["meta"])
+
+            true_label = np.asarray(get("meta.label"))
+            pred_label = np.asarray(get("out.label_logits").argmax(-1))
+            player0_idx, player1_idx = get("meta.idx").T
+            n_variants = np.unique(get("meta.idx")).shape[0]
+
+            # Compute metrics
+            metrics = self._compute_contrastive_metrics(
+                true_label, pred_label, player0_idx, player1_idx
+            )
+
+            # Log metrics with dataset prefix
+            flat_metrics = nd.flatten(metrics, fuse_keys=".")
+            scalar_metrics = {
+                f"{dataset_name}/{k}": v
+                for k, v in flat_metrics.items()
+                if not hasattr(v, "__len__")
+            }
+            if scalar_metrics:
+                trainer.fabric.log_dict(scalar_metrics, step=step)
+
+            # Print summary
+            print_rank_0(f"'{dataset_name}' ranking metrics:")
+            for k, v in flat_metrics.items():
+                if isinstance(v, (int, float)):
+                    print_rank_0(f"    {k}: {v:.4f}")
+            print_rank_0("")
+
+            # Get the data
+            mu_pred = flat_metrics["tournament.detailed.pred_ratings.mu"]
+            mu_true = flat_metrics["tournament.detailed.true_ratings.mu"]
+
+            # Create plots
+            plots = {}
+            plots["confusion_matrix"], ax = plt.subplots(figsize=(10, 8))
+            ConfusionMatrixDisplay.from_predictions(
+                true_label,
+                pred_label,
+                labels=np.arange(len(self.labels)),
+                display_labels=self.labels,
+                ax=ax,
+                cmap="Blues",
+                normalize="true",
+            )
+            ax.set_title(f"{dataset_name} Confusion Matrix")
+
+            for score in ["mu", "conservative_rating"]:
+                plots[f"ratings_scatter_{score}"], ax = plt.subplots(figsize=(10, 8))
+                ax.scatter(mu_true, mu_pred, alpha=0.6)
+                min_val = min(mu_true.min(), mu_pred.min())
+                max_val = max(mu_true.max(), mu_pred.max())
+                ax.plot([min_val, max_val], [min_val, max_val], "k--", lw=1, alpha=0.1)
+                ax.set_xlabel(f"True Ratings ({score})")
+                ax.set_ylabel(f"Predicted Ratings ({score})")
+                ax.set_title(f"{dataset_name} Tournament Ratings ({score})")
+
+                _summary = nd.get(metrics, ("tournament", score))
+                metrics_text = (
+                    f"Spearman:     {_summary['spearman']:.2f}\n"
+                    f"Kendall:      {_summary['kendall']:.2f}\n"
+                    f"Pearson:      {_summary['pearson']:.2f}\n"
+                    f"MAE:          {_summary['mae']:.2f}\n"
+                    f"Precision@12: {_summary['precision@12']:.2f}\n"
+                    f"Recall@12:    {_summary['recall@12']:.2f}"
+                )
+
+                # Add text box with nice formatting
+                bbox_props = dict(
+                    boxstyle="round,pad=0.5",
+                    facecolor="white",
+                    alpha=0.8,
+                    edgecolor="gray",
+                )
+                ax.text(
+                    0.02,
+                    0.98,
+                    metrics_text,
+                    transform=ax.transAxes,
+                    bbox=bbox_props,
+                    fontsize=10,
+                    verticalalignment="top",
+                    fontfamily="monospace",
+                )
+                ax.grid(True, alpha=0.3)
+
+            if save_path:
+                for k, v in plots.items():
+                    v.savefig(save_path / f"e{epoch:04d}_s{step:06d}_{k}.pdf")
+
+            for logger in trainer.fabric.loggers:
+                # FIXME: Step logging is auto-incrementing steps somewhere which is causing errors
+                if logger.__class__.__name__ == "WandbLogger":
+                    # ... skip for now
+                    continue
+
+                    import wandb
+
+                    logger.experiment.log(
+                        {
+                            f"{dataset_name}/confusion_matrix": wandb.plot.confusion_matrix(
+                                y_true=true_label,
+                                preds=pred_label,
+                                class_names=self.labels,
+                            ),
+                        },
+                        step=step,
+                        commit=False,
+                    )
+
+                    # For scatter plot, WandB's built-in scatter requires a table
+                    # Create a wandb Table with the ratings data
+                    ratings_table = wandb.Table(
+                        columns=["true_mu", "pred_mu"],
+                        data=[
+                            [true, pred]
+                            for true, pred in zip(mu_true, mu_pred, strict=False)
+                        ],
+                    )
+
+                    logger.experiment.log(
+                        {
+                            f"{dataset_name}/ratings_scatter": wandb.plot.scatter(
+                                ratings_table,
+                                "true_mu",
+                                "pred_mu",
+                                title=f"{dataset_name} Tournament Ratings: True vs Predicted",
+                            )
+                        },
+                        step=step,
+                        commit=False,
+                    )
+                    logger.experiment.log(
+                        {
+                            f"{dataset_name}/ratings_table": ratings_table,
+                        },
+                        step=step,
+                        commit=False,
+                    )
+
+                    conservative_pred = flat_metrics[
+                        "tournament.detailed.pred_ratings.conservative_rating"
+                    ]
+                    conservative_true = flat_metrics[
+                        "tournament.detailed.true_ratings.conservative_rating"
+                    ]
+
+                    conservative_table = wandb.Table(
+                        columns=["true_conservative", "pred_conservative"],
+                        data=[
+                            [true, pred]
+                            for true, pred in zip(
+                                conservative_true, conservative_pred, strict=False
+                            )
+                        ],
+                    )
+
+                    logger.experiment.log(
+                        {
+                            f"{dataset_name}/conservative_ratings_scatter": wandb.plot.scatter(
+                                conservative_table,
+                                "true_conservative",
+                                "pred_conservative",
+                                title=f"{dataset_name} Conservative Ratings: True vs Predicted",
+                            )
+                        },
+                        step=step,
+                        commit=False,
+                    )
+
+                elif logger.__class__.__name__ == "TensorBoardLogger":
+                    # Helper function to convert figure to tensor
+                    def fig_to_tensor(fig):
+                        buf = BytesIO()
+                        fig.savefig(buf, format="png", bbox_inches="tight")
+                        buf.seek(0)
+                        img = PIL.Image.open(buf)
+                        img_array = np.array(img)
+                        if img_array.shape[-1] == 4:
+                            img_array = img_array[:, :, :3]
+                        return img_array.transpose(2, 0, 1)
+
+                    for k, v in plots.items():
+                        logger.experiment.add_image(
+                            f"{dataset_name}/{k}",
+                            fig_to_tensor(v),
+                            global_step=step,
+                        )
+
+        # Save detailed results to disk
+        if save_path:
+            results_path = save_path / f"e{epoch:04d}_s{step:06d}_metrics.pkl"
+            with open(results_path, "wb") as f:
+                pickle.dump(
+                    {
+                        "epoch": epoch,
+                        "step": step,
+                        "metrics": flat_metrics,
+                    },
+                    f,
+                )
+
+            print_rank_0(f"Saved ranking results to {results_path}")
+
+    def _compute_contrastive_metrics(
+        self,
+        true_label: np.ndarray,
+        pred_label: np.ndarray,
+        player0_idx: np.ndarray,
+        player1_idx: np.ndarray,
+    ) -> tuple[dict, dict]:
+        """Compute metrics for contrastive (tournament) validation."""
+        metrics = {}
+
+        # Classification metrics
+        # ... precision, recall, F1
+        precision, recall, f1, support = precision_recall_fscore_support(
+            true_label,
+            pred_label,
+            labels=np.arange(len(self.labels)),
+            average=None,
+            zero_division=0,
+        )
+
+        for i, label_name in enumerate(self.labels):
+            metrics[f"precision_{label_name}"] = float(precision[i])
+            metrics[f"recall_{label_name}"] = float(recall[i])
+            metrics[f"f1_{label_name}"] = float(f1[i])
+            metrics[f"support_{label_name}"] = int(support[i])
+
+        # ... overall metrics
+        metrics["accuracy"] = np.mean(pred_label == true_label)
+        metrics["macro_f1"] = np.mean(f1)
+
+        # Tournament ranking metrics
+        tournament_results = self._run_tournament(
+            player0_idx, player1_idx, true_label, pred_label
+        )
+        metrics["tournament"] = tournament_results
+
+        return metrics
+
+    def _run_tournament(
+        self,
+        player0_idx: np.ndarray,
+        player1_idx: np.ndarray,
+        true_label: np.ndarray,
+        pred_label: np.ndarray,
+    ) -> dict[str, float]:
+        """Compute tournament-based rankings using TrueSkill."""
+
+        # Compute metrics
+        metrics = {}
+
+        # Create games array for tournament
+        games_pred = np.stack([player0_idx.T, player1_idx, pred_label]).T
+        games_true = np.stack([player0_idx.T, player1_idx, true_label]).T
+
+        # Run tournaments
+        pred_ratings = process_round_robin_trueskill(games_pred)
+        true_ratings = process_round_robin_trueskill(games_true)
+        # ... ensure players are sorted
+        player_idx = list(pred_ratings.keys())
+        assert sorted(pred_ratings.keys()) == player_idx
+        assert list(true_ratings.keys()) == player_idx
+
+        # Merge dicts
+        player_idx = list(pred_ratings.keys())
+        from toolz.curried import compose
+
+        pred_ratings = merge_with(compose(np.array, list), pred_ratings.values())
+        true_ratings = merge_with(compose(np.array, list), true_ratings.values())
+
+        metrics["n_players"] = len(player_idx)
+        metrics["n_games"] = len(games_pred)
+
+        for estimate in ["mu", "conservative_rating"]:
+            metrics[estimate] = {}
+            m = metrics[estimate]
+            # Compute correlation metrics
+            for name, fn in zip(
+                ["spearman", "kendall", "pearson"],
+                [spearmanr, kendalltau, pearsonr],
+                strict=False,
+            ):
+                # ... ratings
+                m[name] = fn(true_ratings[estimate], pred_ratings[estimate])[0]
+            # Compute rating MAE
+            m["mae"] = np.mean(np.abs(true_ratings[estimate] - pred_ratings[estimate]))
+
+            # Compute ranking metrics
+            pred_ranking = np.argsort(pred_ratings[estimate])[::-1]
+            true_ranking = np.argsort(true_ratings[estimate])[::-1]
+            for k in (1, 6, 12, 24, 48, 96, 384):
+                # ... top-k ndcg
+                m[f"ndcg@{k}"] = ndcg_score(
+                    np.clip(true_ratings[estimate], 0, None).reshape(1, -1),
+                    np.clip(pred_ratings[estimate], 0, None).reshape(1, -1),
+                    k=k,
+                )
+                # ... top-k precision
+                top_k_pred = pred_ranking[:k]
+                top_k_true = true_ranking[:k]
+                tp = np.intersect1d(top_k_pred, top_k_true).size
+                m[f"precision@{k}"] = tp / len(top_k_pred)
+                # ... top-k recall
+                m[f"recall@{k}"] = tp / len(top_k_true)
+
+        # Record results
+        return metrics | {
+            "detailed": {
+                "player_idx": player_idx,
+                "pred_ratings": pred_ratings,
+                "true_ratings": true_ratings,
+                "pred_ranking": np.argsort(pred_ratings["mu"])[::-1],
+                "true_ranking": np.argsort(true_ratings["mu"])[::-1],
+                "pred_ranking_conservative": np.argsort(
+                    pred_ratings["conservative_rating"]
+                )[::-1],
+                "true_ranking_conservative": np.argsort(
+                    true_ratings["conservative_rating"]
+                )[::-1],
+            },
+        }
