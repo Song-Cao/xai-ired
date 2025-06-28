@@ -1,5 +1,6 @@
 import functools
 import gc
+import itertools
 import pickle
 import time
 import types
@@ -16,15 +17,19 @@ import torch
 import torch.nn as nn
 from lightning.fabric.utilities.rank_zero import rank_zero_only
 from lightning.fabric.wrappers import _FabricOptimizer
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.stats import kendalltau, pearsonr, spearmanr
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
+    mean_absolute_error,
     ndcg_score,
     precision_recall_fscore_support,
+    r2_score,
 )
 from toolz.curried import merge_with, valfilter
 
 import xai.tool.nested_dict as nd
+from xai.dataloading.base import Label
 from xai.tool.torch_utils import get_memory_usage, map_to, print_rank_0
 from xai.tool.tournament import process_round_robin_trueskill
 
@@ -813,24 +818,121 @@ class RankValidationViaTournament(BaseCallback):
         step = trainer.state["global_step"]
         epoch = trainer.state["current_epoch"]
 
-        all_metrics = {}
-        all_detailed_results = {}
         save_path = None
         if trainer.output_dir:
             save_path = Path(trainer.output_dir) / "val" / f"{dataset_name}"
             save_path.mkdir(exist_ok=True)
 
         for dataset_name, results in self.results_by_dataset.items():
+            plots = {}
             get = lambda x: nd.get(results, x)
 
             results["out"] = merge_with(torch.cat, results["out"])
             results["loss"] = merge_with(torch.cat, results["loss"])
             results["meta"] = merge_with(np.concatenate, results["meta"])
 
-            true_label = np.asarray(get("meta.label"))
-            pred_label = np.asarray(get("out.label_logits").argmax(-1))
-            player0_idx, player1_idx = get("meta.idx").T
-            n_variants = np.unique(get("meta.idx")).shape[0]
+            # Extract the variant indices (in the dataset) and fitness values
+            idxs = get("meta.idx").flatten()
+            # ... get the first occurrence of each idx
+            _, first_occurrence = np.unique(idxs, return_index=True)
+            idxs = idxs[first_occurrence]
+            fitness = get("meta.fitness").flatten()[first_occurrence]
+
+            # TODO: Calculate metrics for the regression task case
+            ## REGRESSION TASK METRICS
+            if trainer.state["cfg"].task.get("contrastive", True):
+                # TODO: Factor out the contrastive metrics computation below
+                ## CONTRASTIVE TASK METRICS
+                true_label = np.asarray(get("meta.label"))
+                pred_label = np.asarray(get("out.label_logits").argmax(-1))
+                player0_idx, player1_idx = get("meta.idx").T
+                n_variants = np.unique(get("meta.idx")).shape[0]
+            else:
+                y_pred = np.asarray(get("out.pred"))
+                y_true = np.asarray(get("out.true"))
+
+                # Compute regression metrics
+                pearson_corr, _ = pearsonr(y_true, y_pred)
+                spearman_corr, _ = spearmanr(y_true, y_pred)
+                kendall_corr, _ = kendalltau(y_true, y_pred)
+                mae = mean_absolute_error(y_true, y_pred)
+                r2 = r2_score(y_true, y_pred)
+
+                # Create scatter plot
+                plots["fitness_regression"], ax = plt.subplots(figsize=(10, 8))
+                ax.scatter(y_true, y_pred, alpha=0.6)
+                min_val = min(y_true.min(), y_pred.min())
+                max_val = max(y_true.max(), y_pred.max())
+                ax.plot([min_val, max_val], [min_val, max_val], "k--", lw=1, alpha=0.1)
+                x_range = y_true.max() - y_true.min()
+                y_range = y_pred.max() - y_pred.min()
+                ax.set_xlim(
+                    y_true.min() - 0.05 * x_range, y_true.max() + 0.05 * x_range
+                )
+                ax.set_ylim(
+                    y_pred.min() - 0.05 * y_range, y_pred.max() + 0.05 * y_range
+                )
+                ax.set_xlabel("True Values")
+                ax.set_ylabel("Predicted Values")
+                ax.set_title(f"{dataset_name} Fitness Regression")
+
+                metrics_text = (
+                    f"Spearman:     {spearman_corr:.3f}\n"
+                    f"Kendall:      {kendall_corr:.3f}\n"
+                    f"Pearson:      {pearson_corr:.3f}\n"
+                    f"MAE:          {mae:.3f}\n"
+                    f"R²:           {r2:.3f}"
+                )
+
+                # Add text box with nice formatting
+                bbox_props = dict(
+                    boxstyle="round,pad=0.5",
+                    facecolor="white",
+                    alpha=0.5,
+                    edgecolor="gray",
+                )
+                ax.text(
+                    0.02,
+                    0.98,
+                    metrics_text,
+                    transform=ax.transAxes,
+                    bbox=bbox_props,
+                    fontsize=10,
+                    verticalalignment="top",
+                    fontfamily="monospace",
+                )
+                ax.grid(True, alpha=0.3)
+
+                # ... generate pseudo-games from the regression task for the tournament
+                player_idx = get("meta.idx")
+                player0_idx, player1_idx, pred_label, true_label = [], [], [], []
+                assert len(player_idx) <= 600, "Too many players for the tournament"
+                for game_idx, (player0, player1) in enumerate(
+                    itertools.combinations(player_idx, 2)
+                ):
+                    player0_idx.append(player0)
+                    player1_idx.append(player1)
+
+                    # TODO: Add tolerance
+                    if y_pred[player1] > y_pred[player0]:
+                        pred = Label.P1_IS_BETTER
+                    elif y_pred[player1] < y_pred[player0]:
+                        pred = Label.P0_IS_BETTER
+                    else:
+                        pred = Label.SIMILAR
+
+                    if y_true[player1] > y_true[player0]:
+                        true = Label.P1_IS_BETTER
+                    elif y_true[player1] < y_true[player0]:
+                        true = Label.P0_IS_BETTER
+                    else:
+                        true = Label.SIMILAR
+
+                    pred_label.append(pred)
+                    true_label.append(true)
+
+                player0_idx, player1_idx = np.array(player0_idx), np.array(player1_idx)
+                pred_label, true_label = np.array(pred_label), np.array(true_label)
 
             # Compute metrics
             metrics = self._compute_contrastive_metrics(
@@ -847,30 +949,92 @@ class RankValidationViaTournament(BaseCallback):
             if scalar_metrics:
                 trainer.fabric.log_dict(scalar_metrics, step=step)
 
-            # Print summary
-            print_rank_0(f"'{dataset_name}' ranking metrics:")
-            for k, v in flat_metrics.items():
-                if isinstance(v, (int, float)):
-                    print_rank_0(f"    {k}: {v:.4f}")
-            print_rank_0("")
-
             # Get the data
             mu_pred = flat_metrics["tournament.detailed.pred_ratings.mu"]
             mu_true = flat_metrics["tournament.detailed.true_ratings.mu"]
 
             # Create plots
-            plots = {}
             plots["confusion_matrix"], ax = plt.subplots(figsize=(10, 8))
-            ConfusionMatrixDisplay.from_predictions(
+            disp = ConfusionMatrixDisplay.from_predictions(
                 true_label,
                 pred_label,
                 labels=np.arange(len(self.labels)),
                 display_labels=self.labels,
                 ax=ax,
                 cmap="Blues",
+                colorbar=False,
                 normalize="true",
             )
+            # Create a divider for the existing axes
+            divider = make_axes_locatable(ax)
+            cax = divider.append_axes("right", size="5%", pad=0.1)
+
+            # Get the actual data range from the image
+            im = disp.im_
+            vmin, vmax = im.get_clim()  # Get the color limits from the image
+
+            # Create colorbar with the same normalization as the image
+            cbar = plt.colorbar(im, cax=cax)
+
+            # If you want to force the colorbar to show 0-1 range regardless of actual data
+            # (useful for normalized confusion matrices)
+            im.set_clim(0, 1)
+            cbar.set_ticks([0, 0.25, 0.5, 0.75, 1])
+            cbar.set_ticklabels(["0", "0.25", "0.5", "0.75", "1"])
+
             ax.set_title(f"{dataset_name} Confusion Matrix")
+
+            # Compute regression metrics
+            y_pred = np.asarray(mu_pred)
+            y_true = fitness
+            pearson_corr, _ = pearsonr(y_true, y_pred)
+            spearman_corr, _ = spearmanr(y_true, y_pred)
+            kendall_corr, _ = kendalltau(y_true, y_pred)
+            mae = mean_absolute_error(y_true, y_pred)
+            r2 = r2_score(y_true, y_pred)
+
+            # Create scatter plot
+            plots[f"{dataset_name}_ranking_vs_fitness"], ax = plt.subplots(
+                figsize=(10, 8)
+            )
+            ax.scatter(y_true, y_pred, alpha=0.6)
+            min_val = min(y_true.min(), y_pred.min())
+            max_val = max(y_true.max(), y_pred.max())
+            ax.plot([min_val, max_val], [min_val, max_val], "k--", lw=1, alpha=0.1)
+            x_range = y_true.max() - y_true.min()
+            y_range = y_pred.max() - y_pred.min()
+            ax.set_xlim(y_true.min() - 0.05 * x_range, y_true.max() + 0.05 * x_range)
+            ax.set_ylim(y_pred.min() - 0.05 * y_range, y_pred.max() + 0.05 * y_range)
+            ax.set_xlabel("Fitness")
+            ax.set_ylabel("Trueskill ranking (mu)")
+            ax.set_title(f"{dataset_name} Ranking vs Fitness")
+
+            metrics_text = (
+                f"Spearman:     {spearman_corr:.3f}\n"
+                f"Kendall:      {kendall_corr:.3f}\n"
+                f"Pearson:      {pearson_corr:.3f}\n"
+                f"MAE:          {mae:.3f}\n"
+                f"R²:           {r2:.3f}"
+            )
+
+            # Add text box with nice formatting
+            bbox_props = dict(
+                boxstyle="round,pad=0.5",
+                facecolor="white",
+                alpha=0.5,
+                edgecolor="gray",
+            )
+            ax.text(
+                0.02,
+                0.98,
+                metrics_text,
+                transform=ax.transAxes,
+                bbox=bbox_props,
+                fontsize=10,
+                verticalalignment="top",
+                fontfamily="monospace",
+            )
+            ax.grid(True, alpha=0.3)
 
             for score in ["mu", "conservative_rating"]:
                 plots[f"ratings_scatter_{score}"], ax = plt.subplots(figsize=(10, 8))
@@ -896,7 +1060,7 @@ class RankValidationViaTournament(BaseCallback):
                 bbox_props = dict(
                     boxstyle="round,pad=0.5",
                     facecolor="white",
-                    alpha=0.8,
+                    alpha=0.5,
                     edgecolor="gray",
                 )
                 ax.text(
@@ -1009,9 +1173,7 @@ class RankValidationViaTournament(BaseCallback):
 
                     for k, v in plots.items():
                         logger.experiment.add_image(
-                            f"{dataset_name}/{k}",
-                            fig_to_tensor(v),
-                            global_step=step,
+                            f"{dataset_name}/{k}", fig_to_tensor(v), global_step=step
                         )
 
         # Save detailed results to disk

@@ -180,7 +180,7 @@ def main(cfg: DictConfig):
     if cfg.get("debug", False):
         callbacks += [
             TrainingHealthTracker(
-                log_freq=50,
+                log_freq=100,
                 keep_cache=not loggers,
                 filter_grads=lambda x: "_forward_module" in x,
                 filter_weights=lambda x: "_forward_module" in x,

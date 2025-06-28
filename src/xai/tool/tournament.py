@@ -70,8 +70,7 @@ def process_round_robin_trueskill(games_array):
     return results
 
 
-# Example usage
-def example_usage():
+if __name__ == "__main__":
     # Sample data: [player0, player1, outcome]
     # outcome using Label enum values directly
     games = np.array(
@@ -107,7 +106,3 @@ def example_usage():
             f"σ={stats['sigma']:.2f}, "
             f"Conservative={stats['conservative_rating']:.2f}"
         )
-
-
-if __name__ == "__main__":
-    example_usage()
