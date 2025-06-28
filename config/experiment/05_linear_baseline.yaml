@@ -12,9 +12,12 @@ tags:
  - "debugging"
  - "linear_baseline"
  - "parametric"
+ - "regression"
  - ${now:%Y-%m-%d}
  - ${git_commit:}
 seed: 1
+task: 
+  contrastive: false
 
 model: 
   d_in: 5800  # (n_channels * n_seqs) = (20 * 290)
