@@ -84,6 +84,7 @@ def main(cfg: DictConfig):
         data = data[~is_inactive].reset_index(drop=True)
 
     train = data.query(cfg.task.train.query).copy()
+    is_contrastive = cfg.task.get("contrastive", True)
 
     # Create dataset
     if cfg.debug:
@@ -102,7 +103,7 @@ def main(cfg: DictConfig):
         idxs = train.index.values
 
     # ... set up training datasets
-    if cfg.task.get("contrastive", True):
+    if is_contrastive:
         train_data = PairDatasetWrapper(PandasDataset(train))
         train_sampler = PairSampler(idxs, shuffle=True, symmetric=cfg.task.symmetric)
         train_loader = torch.utils.data.DataLoader(
@@ -123,6 +124,9 @@ def main(cfg: DictConfig):
             collate_fn=lambda x: single_collate(x, embedder),
             shuffle=True,
         )
+    log_rank_0.info(
+        f"{'Train':16}|{len(train_loader):>2} batches, {train_loader.batch_size:>4} samples/batch | {is_contrastive=}"
+    )
 
     # ... set up validation tasks
     val_idx, val_data, val_sampler, val_loaders = {}, {}, {}, {}
@@ -137,7 +141,7 @@ def main(cfg: DictConfig):
         val_idx_subset = np.arange(len(val_subset))
         val_subset.reset_index(drop=False, inplace=True)
 
-        if cfg.task.get("contrastive", True):
+        if is_contrastive:
             val_data[name] = PairDatasetWrapper(PandasDataset(val_subset))
             val_sampler[name] = PairSampler(
                 val_idx_subset, shuffle=False, symmetric=True
@@ -154,6 +158,9 @@ def main(cfg: DictConfig):
             sampler=val_sampler[name],
             num_workers=cfg.loader.val.num_workers,
             collate_fn=collate_fn,
+        )
+        log_rank_0.info(
+            f" {name:15}|{len(val_subset):>4} samples | {len(val_loaders[name]):>2} batches, {val_loaders[name].batch_size:>4} samples/batch | {is_contrastive=}"
         )
 
     # ... attempt getting a test batch of each loader for a quick check
@@ -225,7 +232,7 @@ if __name__ == "__main__":
 
         cfg = build_hydra_config(
             overrides=[
-                "experiment=03_dyab_style_baseline",
+                "experiment=05_linear_baseline",
                 "task=extrapolate_from_doubles",
             ]
         )

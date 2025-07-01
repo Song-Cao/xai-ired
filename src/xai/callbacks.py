@@ -6,21 +6,16 @@ import time
 import types
 from abc import ABC
 from collections import defaultdict
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
-import PIL.Image
 import torch
 import torch.nn as nn
 from lightning.fabric.utilities.rank_zero import rank_zero_only
 from lightning.fabric.wrappers import _FabricOptimizer
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.stats import kendalltau, pearsonr, spearmanr
 from sklearn.metrics import (
-    ConfusionMatrixDisplay,
     mean_absolute_error,
     ndcg_score,
     precision_recall_fscore_support,
@@ -30,6 +25,8 @@ from toolz.curried import merge_with, valfilter
 
 import xai.tool.nested_dict as nd
 from xai.dataloading.base import Label
+from xai.tool.plotting import create_confusion_matrix, create_scatter
+from xai.tool.tensorboard_utils import fig_to_tensor
 from xai.tool.torch_utils import get_memory_usage, map_to, print_rank_0
 from xai.tool.tournament import process_round_robin_trueskill
 
@@ -471,50 +468,18 @@ class TrainingHealthTracker(BaseCallback):
     def _log_histograms(self, trainer, name, output, counts, bin_edges, step):
         for logger in trainer.fabric.loggers:
             if logger.__class__.__name__ == "TensorBoardLogger":
-                self._log_tensorboard_histogram(
-                    logger, name, output, counts, bin_edges, step
+                logger.experiment.add_histogram_raw(
+                    name + "/hist",
+                    min=output.amin().item(),
+                    max=output.amax().item(),
+                    num=output.numel(),
+                    sum=output.sum().item(),
+                    sum_squares=output.pow(2).sum().item(),
+                    bucket_limits=bin_edges.tolist(),
+                    bucket_counts=counts.tolist(),
+                    global_step=step,
+                    walltime=None,
                 )
-            elif logger.__class__.__name__ == "WandbLogger":
-                self._log_wandb_histogram(logger, name, counts, bin_edges, step)
-
-    @rank_zero_only
-    def _log_tensorboard_histogram(
-        self,
-        logger: "TensorBoardLogger",
-        name: str,
-        output: torch.Tensor,
-        counts: np.ndarray,
-        bin_edges: np.ndarray,
-        step: int,
-    ):
-        cum_counts = np.cumsum(np.greater(counts, 0))
-        start, end = np.searchsorted(cum_counts, [0, cum_counts[-1] - 1], side="right")
-        start = int(start)
-        end = int(end) + 1
-        del cum_counts
-
-        # TensorBoard only includes the right bin edges. To still have the leftmost limit
-        # included, we include an empty bin left.
-        # If start == 0, we need to add an empty one left, otherwise we can just include the bin left to the
-        # first nonzero-count bin:
-        counts = (
-            counts[start - 1 : end]
-            if start > 0
-            else np.concatenate([[0], counts[:end]])
-        )
-        bin_edges = bin_edges[start : end + 1]
-        logger.experiment.add_histogram_raw(
-            name + "/hist",
-            min=output.amin().item(),
-            max=output.amax().item(),
-            num=output.numel(),
-            sum=output.sum().item(),
-            sum_squares=output.pow(2).sum().item(),
-            bucket_limits=bin_edges.tolist(),
-            bucket_counts=counts.tolist(),
-            global_step=step,
-            walltime=None,
-        )
 
     @rank_zero_only
     def _log_wandb_histogram(
@@ -836,6 +801,7 @@ class RankValidationViaTournament(BaseCallback):
             # ... get the first occurrence of each idx
             _, first_occurrence = np.unique(idxs, return_index=True)
             idxs = idxs[first_occurrence]
+            variants = get("meta.var").flatten()[first_occurrence]
             fitness = get("meta.fitness").flatten()[first_occurrence]
 
             # TODO: Calculate metrics for the regression task case
@@ -859,23 +825,6 @@ class RankValidationViaTournament(BaseCallback):
                 r2 = r2_score(y_true, y_pred)
 
                 # Create scatter plot
-                plots["fitness_regression"], ax = plt.subplots(figsize=(10, 8))
-                ax.scatter(y_true, y_pred, alpha=0.6)
-                min_val = min(y_true.min(), y_pred.min())
-                max_val = max(y_true.max(), y_pred.max())
-                ax.plot([min_val, max_val], [min_val, max_val], "k--", lw=1, alpha=0.1)
-                x_range = y_true.max() - y_true.min()
-                y_range = y_pred.max() - y_pred.min()
-                ax.set_xlim(
-                    y_true.min() - 0.05 * x_range, y_true.max() + 0.05 * x_range
-                )
-                ax.set_ylim(
-                    y_pred.min() - 0.05 * y_range, y_pred.max() + 0.05 * y_range
-                )
-                ax.set_xlabel("True Values")
-                ax.set_ylabel("Predicted Values")
-                ax.set_title(f"{dataset_name} Fitness Regression")
-
                 metrics_text = (
                     f"Spearman:     {spearman_corr:.3f}\n"
                     f"Kendall:      {kendall_corr:.3f}\n"
@@ -884,24 +833,19 @@ class RankValidationViaTournament(BaseCallback):
                     f"R²:           {r2:.3f}"
                 )
 
-                # Add text box with nice formatting
-                bbox_props = dict(
-                    boxstyle="round,pad=0.5",
-                    facecolor="white",
-                    alpha=0.5,
-                    edgecolor="gray",
-                )
-                ax.text(
-                    0.02,
-                    0.98,
+                plots["fitness_regression"], _ = create_scatter(
+                    y_true,
+                    y_pred,
+                    "True Values",
+                    "Predicted Values",
+                    f"{dataset_name} Fitness Regression",
                     metrics_text,
-                    transform=ax.transAxes,
-                    bbox=bbox_props,
-                    fontsize=10,
-                    verticalalignment="top",
-                    fontfamily="monospace",
+                    datapoint_labels=variants,
+                    color=[
+                        "C1" if variant in trainer.state["samples_seen"] else "C0"
+                        for variant in variants
+                    ],
                 )
-                ax.grid(True, alpha=0.3)
 
                 # ... generate pseudo-games from the regression task for the tournament
                 player_idx = get("meta.idx")
@@ -954,37 +898,15 @@ class RankValidationViaTournament(BaseCallback):
             mu_true = flat_metrics["tournament.detailed.true_ratings.mu"]
 
             # Create plots
-            plots["confusion_matrix"], ax = plt.subplots(figsize=(10, 8))
-            disp = ConfusionMatrixDisplay.from_predictions(
+            plots["confusion_matrix"], _ = create_confusion_matrix(
                 true_label,
                 pred_label,
                 labels=np.arange(len(self.labels)),
                 display_labels=self.labels,
-                ax=ax,
-                cmap="Blues",
-                colorbar=False,
-                normalize="true",
+                title=f"{dataset_name} Confusion Matrix",
             )
-            # Create a divider for the existing axes
-            divider = make_axes_locatable(ax)
-            cax = divider.append_axes("right", size="5%", pad=0.1)
 
-            # Get the actual data range from the image
-            im = disp.im_
-            vmin, vmax = im.get_clim()  # Get the color limits from the image
-
-            # Create colorbar with the same normalization as the image
-            cbar = plt.colorbar(im, cax=cax)
-
-            # If you want to force the colorbar to show 0-1 range regardless of actual data
-            # (useful for normalized confusion matrices)
-            im.set_clim(0, 1)
-            cbar.set_ticks([0, 0.25, 0.5, 0.75, 1])
-            cbar.set_ticklabels(["0", "0.25", "0.5", "0.75", "1"])
-
-            ax.set_title(f"{dataset_name} Confusion Matrix")
-
-            # Compute regression metrics
+            # Compute regression metrics between ranking and fitness
             y_pred = np.asarray(mu_pred)
             y_true = fitness
             pearson_corr, _ = pearsonr(y_true, y_pred)
@@ -993,23 +915,7 @@ class RankValidationViaTournament(BaseCallback):
             mae = mean_absolute_error(y_true, y_pred)
             r2 = r2_score(y_true, y_pred)
 
-            # Create scatter plot
-            plots[f"{dataset_name}_ranking_vs_fitness"], ax = plt.subplots(
-                figsize=(10, 8)
-            )
-            ax.scatter(y_true, y_pred, alpha=0.6)
-            min_val = min(y_true.min(), y_pred.min())
-            max_val = max(y_true.max(), y_pred.max())
-            ax.plot([min_val, max_val], [min_val, max_val], "k--", lw=1, alpha=0.1)
-            x_range = y_true.max() - y_true.min()
-            y_range = y_pred.max() - y_pred.min()
-            ax.set_xlim(y_true.min() - 0.05 * x_range, y_true.max() + 0.05 * x_range)
-            ax.set_ylim(y_pred.min() - 0.05 * y_range, y_pred.max() + 0.05 * y_range)
-            ax.set_xlabel("Fitness")
-            ax.set_ylabel("Trueskill ranking (mu)")
-            ax.set_title(f"{dataset_name} Ranking vs Fitness")
-
-            metrics_text = (
+            metrics_text_rf = (
                 f"Spearman:     {spearman_corr:.3f}\n"
                 f"Kendall:      {kendall_corr:.3f}\n"
                 f"Pearson:      {pearson_corr:.3f}\n"
@@ -1017,37 +923,23 @@ class RankValidationViaTournament(BaseCallback):
                 f"R²:           {r2:.3f}"
             )
 
-            # Add text box with nice formatting
-            bbox_props = dict(
-                boxstyle="round,pad=0.5",
-                facecolor="white",
-                alpha=0.5,
-                edgecolor="gray",
+            plots[f"{dataset_name}_ranking_vs_fitness"], _ = create_scatter(
+                y_true,
+                y_pred,
+                "Fitness",
+                "Trueskill ranking (mu)",
+                f"{dataset_name} Ranking vs Fitness",
+                metrics_text_rf,
+                datapoint_labels=variants,
+                color=[
+                    "C1" if variant in trainer.state["samples_seen"] else "C0"
+                    for variant in variants
+                ],
             )
-            ax.text(
-                0.02,
-                0.98,
-                metrics_text,
-                transform=ax.transAxes,
-                bbox=bbox_props,
-                fontsize=10,
-                verticalalignment="top",
-                fontfamily="monospace",
-            )
-            ax.grid(True, alpha=0.3)
 
             for score in ["mu", "conservative_rating"]:
-                plots[f"ratings_scatter_{score}"], ax = plt.subplots(figsize=(10, 8))
-                ax.scatter(mu_true, mu_pred, alpha=0.6)
-                min_val = min(mu_true.min(), mu_pred.min())
-                max_val = max(mu_true.max(), mu_pred.max())
-                ax.plot([min_val, max_val], [min_val, max_val], "k--", lw=1, alpha=0.1)
-                ax.set_xlabel(f"True Ratings ({score})")
-                ax.set_ylabel(f"Predicted Ratings ({score})")
-                ax.set_title(f"{dataset_name} Tournament Ratings ({score})")
-
                 _summary = nd.get(metrics, ("tournament", score))
-                metrics_text = (
+                metrics_text_tr = (
                     f"Spearman:     {_summary['spearman']:.2f}\n"
                     f"Kendall:      {_summary['kendall']:.2f}\n"
                     f"Pearson:      {_summary['pearson']:.2f}\n"
@@ -1056,24 +948,19 @@ class RankValidationViaTournament(BaseCallback):
                     f"Recall@12:    {_summary['recall@12']:.2f}"
                 )
 
-                # Add text box with nice formatting
-                bbox_props = dict(
-                    boxstyle="round,pad=0.5",
-                    facecolor="white",
-                    alpha=0.5,
-                    edgecolor="gray",
+                plots[f"ratings_scatter_{score}"], _ = create_scatter(
+                    mu_true,
+                    mu_pred,
+                    f"True Ratings ({score})",
+                    f"Predicted Ratings ({score})",
+                    f"{dataset_name} Tournament Ratings ({score})",
+                    metrics_text_tr,
+                    datapoint_labels=variants,
+                    color=[
+                        "C1" if variant in trainer.state["samples_seen"] else "C0"
+                        for variant in variants
+                    ],
                 )
-                ax.text(
-                    0.02,
-                    0.98,
-                    metrics_text,
-                    transform=ax.transAxes,
-                    bbox=bbox_props,
-                    fontsize=10,
-                    verticalalignment="top",
-                    fontfamily="monospace",
-                )
-                ax.grid(True, alpha=0.3)
 
             if save_path:
                 for k, v in plots.items():
@@ -1085,92 +972,7 @@ class RankValidationViaTournament(BaseCallback):
                     # ... skip for now
                     continue
 
-                    import wandb
-
-                    logger.experiment.log(
-                        {
-                            f"{dataset_name}/confusion_matrix": wandb.plot.confusion_matrix(
-                                y_true=true_label,
-                                preds=pred_label,
-                                class_names=self.labels,
-                            ),
-                        },
-                        step=step,
-                        commit=False,
-                    )
-
-                    # For scatter plot, WandB's built-in scatter requires a table
-                    # Create a wandb Table with the ratings data
-                    ratings_table = wandb.Table(
-                        columns=["true_mu", "pred_mu"],
-                        data=[
-                            [true, pred]
-                            for true, pred in zip(mu_true, mu_pred, strict=False)
-                        ],
-                    )
-
-                    logger.experiment.log(
-                        {
-                            f"{dataset_name}/ratings_scatter": wandb.plot.scatter(
-                                ratings_table,
-                                "true_mu",
-                                "pred_mu",
-                                title=f"{dataset_name} Tournament Ratings: True vs Predicted",
-                            )
-                        },
-                        step=step,
-                        commit=False,
-                    )
-                    logger.experiment.log(
-                        {
-                            f"{dataset_name}/ratings_table": ratings_table,
-                        },
-                        step=step,
-                        commit=False,
-                    )
-
-                    conservative_pred = flat_metrics[
-                        "tournament.detailed.pred_ratings.conservative_rating"
-                    ]
-                    conservative_true = flat_metrics[
-                        "tournament.detailed.true_ratings.conservative_rating"
-                    ]
-
-                    conservative_table = wandb.Table(
-                        columns=["true_conservative", "pred_conservative"],
-                        data=[
-                            [true, pred]
-                            for true, pred in zip(
-                                conservative_true, conservative_pred, strict=False
-                            )
-                        ],
-                    )
-
-                    logger.experiment.log(
-                        {
-                            f"{dataset_name}/conservative_ratings_scatter": wandb.plot.scatter(
-                                conservative_table,
-                                "true_conservative",
-                                "pred_conservative",
-                                title=f"{dataset_name} Conservative Ratings: True vs Predicted",
-                            )
-                        },
-                        step=step,
-                        commit=False,
-                    )
-
                 elif logger.__class__.__name__ == "TensorBoardLogger":
-                    # Helper function to convert figure to tensor
-                    def fig_to_tensor(fig):
-                        buf = BytesIO()
-                        fig.savefig(buf, format="png", bbox_inches="tight")
-                        buf.seek(0)
-                        img = PIL.Image.open(buf)
-                        img_array = np.array(img)
-                        if img_array.shape[-1] == 4:
-                            img_array = img_array[:, :, :3]
-                        return img_array.transpose(2, 0, 1)
-
                     for k, v in plots.items():
                         logger.experiment.add_image(
                             f"{dataset_name}/{k}", fig_to_tensor(v), global_step=step

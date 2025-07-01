@@ -10,12 +10,14 @@ References:
 import inspect
 import math
 from abc import ABC, abstractmethod
+from collections import Counter
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import lightning as L
+import numpy as np
 import torch
 from lightning.fabric.accelerators import Accelerator
 from lightning.fabric.loggers import Logger
@@ -291,7 +293,8 @@ class FabricTrainer(ABC):
             "scheduler": None,  # dtype: _FabricLRScheduler | None
             "global_step": 0,  # dtype: int
             "current_epoch": 0,  # dtype: int
-            "cfg": {},  # dtype: DictConfig | dict
+            "cfg": {},  # dtype: DictConfig | dict,
+            "samples_seen": Counter(),  # dtype: Counter
         }
 
         # Initialize self.state with default values if it doesn't exist
@@ -523,6 +526,11 @@ class FabricTrainer(ABC):
                 )
                 loss = train_step_output["loss"] / self.grad_accum_steps
                 self.fabric.backward(loss)
+
+            # ... update the samples seen counter
+            self.state["samples_seen"] += Counter(
+                np.asarray(batch["meta"].get("var", [])).flatten()
+            )
 
             fabric.call(
                 "on_after_train_step",
