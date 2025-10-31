@@ -64,6 +64,11 @@ def create_quantile_based_validation_subset(
         quantile_candidates = quantile_candidates.sort_values(
             by="fitness_combined", ascending=False
         )
+        if n_samples_per_quantile == -1:
+            candidate_indices.extend(
+                quantile_candidates.index.tolist()
+            )
+            continue
         if sampling_strategy == "head":
             candidate_indices.extend(
                 quantile_candidates.head(n_samples_per_quantile).index.tolist()

@@ -1,1 +1,2 @@
-experiments: /Users/simon/code/hollfelderlab/xai-ired/experiments
+experiments: "/Users/songcao/OneDrive - University of Cambridge/xai-ired/src/xai/experiments"
+output: "${paths.experiments}/${name}/${now:%Y-%m-%d_%H-%M}"

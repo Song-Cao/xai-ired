@@ -1,0 +1,51 @@
+# @package _global_
+
+defaults:
+  - /embedder/one_hot_aa@embedder
+  - override /model: flat_linear
+  - override /trainer: antisymmetric_regressor
+  - override /optimizer: adamw
+  - override /scheduler: constant
+
+name: linear_extrapolate_from_singles
+version: ${now:%Y-%m-%d_%H-%M}
+
+paths:
+  output: ${paths.experiments}/${name}/${version}
+
+tags:
+ - "debugging"
+ - "linear_baseline"
+ - "parametric"
+ - "regression"
+ - ${now:%Y-%m-%d}
+ - ${git_commit:}
+seed: 1
+task: 
+  contrastive: false
+
+model: 
+  d_in: 5800  # (n_channels * n_seqs) = (20 * 290)
+  d_out: 1
+  bias: false
+
+trainer: 
+  symmetrize: true
+
+optimizer:
+  weight_decay: 1e-2
+  lr: 1e-3
+  betas: [0.9, 0.999]
+
+loader:
+  train:
+    batch_size: 128
+    num_workers: 0
+    persistent_workers: False
+    pin_memory: False
+
+  val:
+    batch_size: 128
+    num_workers: 0
+    persistent_workers: False
+    pin_memory: False

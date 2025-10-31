@@ -8,6 +8,11 @@ defaults:
   - override /scheduler: constant
 
 name: flat_linear_baseline
+version: ${now:%Y-%m-%d_%H-%M}
+
+paths:
+  output: ${paths.experiments}/${name}/${version}
+
 tags:
  - "debugging"
  - "linear_baseline"

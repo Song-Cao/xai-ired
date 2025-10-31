@@ -1,4 +1,4 @@
-import os
+import os, sys
 
 import hydra
 import lovely_tensors as lt
@@ -7,6 +7,8 @@ import pandas as pd
 import torch
 from lightning import fabric
 from omegaconf import DictConfig, OmegaConf, open_dict
+
+sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from xai.callbacks import (
     LossLoggingCallback,

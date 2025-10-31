@@ -1,12 +1,13 @@
-name: hollfelder 
+name: xai-ired 
+
 
 channels:
-  - pytorch
   - conda-forge
+  - pytorch
   - nodefaults
-  
+
 dependencies:
-  - python=3.12
+  - python=3.11
   # General
   - cytoolz
   - loguru
@@ -16,7 +17,7 @@ dependencies:
   - pytest
 
   # Data wrangling
-  - numpy<2.0
+  - numpy>=1.26,<2.0
   - pandas
   - scipy
   - biotite
@@ -34,6 +35,9 @@ dependencies:
   - pytorch
   - lightning
 
+  # Arrow from conda (prebuilt binaries!)
+  - pyarrow            # <- moved here (no compile)
+
   # Other
   - pip
   - pip:
@@ -42,10 +46,8 @@ dependencies:
     - python-dotenv
     - commitizen
     - openpyxl
-    - pyarrow
     - logomaker
     - matplotlib-venn
-    - pyarrow
     - hydra-core
     - lovely-tensors
     - jaxtyping

@@ -7,34 +7,34 @@ train:
   query: (aa_nham <= 1) | (aa_variant == 'WT')
 
 val:
-  handpicked:
-    _target_: xai.dataloading.validation.create_quantile_based_validation_subset
-    candidate_query: has_s0_in_all_replica & (aa_nham > 2)
-    inclusion_query: aa_variant in ['WT', 'T241A', 'S68P', 'P203Q', 'S68P,T241A', 'S68P,P203Q,T241A', 'S68P,P203Q,T241A,H244Y', 'K38N,P203Q,T241A']
-    n_quantiles: 10
-    n_samples_per_quantile: 1
-    sampling_strategy: head
+  #handpicked:
+  #  _target_: xai.dataloading.validation.create_quantile_based_validation_subset
+  #  candidate_query: has_s0_in_all_replica & (aa_nham > 2)
+  #  inclusion_query: aa_variant in ['WT', 'T241A', 'S68P', 'P203Q', 'S68P,T241A', 'S68P,P203Q,T241A', 'S68P,P203Q,T241A,H244Y', 'K38N,P203Q,T241A']
+  #  n_quantiles: 10
+  #  n_samples_per_quantile: 1
+  #  sampling_strategy: head
   random:
     _target_: xai.dataloading.validation.create_quantile_based_validation_subset
     candidate_query: aa_nham > 1
     inclusion_query: aa_variant in ['WT']
     n_quantiles: 8
-    n_samples_per_quantile: 10
+    n_samples_per_quantile: 20
     sampling_strategy: random
     random_state: 42
-  not_T241A:
-    _target_: xai.dataloading.validation.create_quantile_based_validation_subset
-    candidate_query: ~aa_variant.str.contains('T241A')
-    inclusion_query: aa_variant in ['WT']
-    n_quantiles: 10
-    n_samples_per_quantile: 10
-    sampling_strategy: random
-    random_state: 42
-  among_T241A:
-    _target_: xai.dataloading.validation.create_quantile_based_validation_subset
-    candidate_query: aa_variant.str.contains('T241A')
-    inclusion_query: aa_variant in ['WT']
-    n_quantiles: 10
-    n_samples_per_quantile: 10
-    sampling_strategy: random
-    random_state: 42
+  #not_T241A:
+  #  _target_: xai.dataloading.validation.create_quantile_based_validation_subset
+  #  candidate_query: ~aa_variant.str.contains('T241A')
+  #  inclusion_query: aa_variant in ['WT']
+  #  n_quantiles: 10
+  #  n_samples_per_quantile: 10
+  #  sampling_strategy: random
+  #  random_state: 42
+  #among_T241A:
+  #  _target_: xai.dataloading.validation.create_quantile_based_validation_subset
+  #  candidate_query: aa_variant.str.contains('T241A')
+  #  inclusion_query: aa_variant in ['WT']
+  #  n_quantiles: 10
+  #  n_samples_per_quantile: 10
+  #  sampling_strategy: random
+  #  random_state: 42

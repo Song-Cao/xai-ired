@@ -2,7 +2,7 @@ _target_: xai.trainer.antisymmetric_regressor.AntiSymmetricRegressionTrainer
 
 symmetrize: true
 
-max_epochs: 10_000
+max_epochs: 100
 max_steps: 1_000_000
 clip_grad_max_norm: 1.0
 
